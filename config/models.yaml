@@ -1,0 +1,395 @@
+# Example declarative model catalog for Tarmac.
+# In daily use, run `tarmac scan --json` and `tarmac onboard --dry-run --json`
+# to discover and register local models from Ollama, LM Studio, Hugging Face,
+# GGUF directories, Splash, and Strata into ~/.tarmac/models.yaml.
+
+models:
+  - id: splash-qwen4-35b-a3b-q6k
+    name: Qwen4 35B-A3B · Q6_K · Splash
+    modality: vlm
+    engine: splash
+    path: "/Volumes/AI-SSD/Models/Splash-Qwen4-35B-A3B"
+    est_ram_gb: 32.0
+    tier: exclusive
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [llm, vlm]
+    engine_config:
+      working_context: 131072
+      request_defaults: {max_tokens: 16384}
+      reasoning: true
+      managed: true
+      remote_model: "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q6_K"
+      client_aliases: [qwen4-35b-splash, qwen4-35b-a3b-splash]
+      context_size: 131072
+      max_memory_gb: 38
+      # Optional Splash 1.8.0 SSD prefix cache (defaults to max_cache_disk: "0", disabled):
+      # max_cache_disk: "16G"        # "0", "auto", or size string / byte int
+      # persistent_cache: true       # requires non-zero max_cache_disk; defaults to <outputs_root>/splash-prefix-cache/<model.id>
+      # cache_dir: "/Volumes/AI-SSD/Outputs/tarmac/splash-prefix-cache/splash-qwen4-35b-a3b-q6k"
+      # cache_history_spacing: "8K"  # 4K..1M tokens; requires non-zero max_cache_disk
+  - id: deepseek-v4.1-auto
+    name: DeepSeek V4.1 智能路由 · Auto
+    modality: llm
+    engine: auto_route
+    path: "/Volumes/AI-SSD/Models"
+    est_ram_gb: 50.5
+    tier: exclusive
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [llm, auto-route]
+    engine_config:
+      context_size: 65536
+      working_context: 65536
+      max_output_tokens: 4096
+      request_defaults: {max_tokens: 4096, repeat_penalty: 1.08}
+      reasoning: true
+      targets:
+        code: deepseek-v4.1-k140-code
+        zh: deepseek-v4.1-k158-zh
+      tools_target: deepseek-v4.1-k158-agent
+      default_target: deepseek-v4.1-k158-zh
+      classifier_model: laya-mlx-systemone
+      switch_min_confidence: 0.12
+      classifier_timeout_s: 1.0
+  - id: splash-qwen3.8-27b-q8
+    name: Qwen3.8 27B · Q8 · Splash
+    modality: vlm
+    engine: splash
+    path: "/Volumes/AI-SSD/Models/Splash-Qwen3.8-27B-Q8"
+    est_ram_gb: 33.0
+    tier: exclusive
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [llm]
+    engine_config:
+      orca_pi_clamp_min_input: 28672  # Pi 32K window minus its 4096-token safety margin
+      working_context: 131072
+      request_defaults: {max_tokens: 16384}
+      reasoning: true
+      base_url: "http://127.0.0.1:8000"
+      api_key_file: "~/.omlx/settings.json"
+      client_aliases: [qwen-uncensored-splash, qwen-uncensored-splash-thinking, qwen-uncensored-splash-no-thinking]
+      coordinate_idle_weights: true
+      remote_model: "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:Q8_0"
+      context_size: 131072
+  - id: Qwen3.8-27B-Uncensored-Q8_0
+    name: Qwen3.8 27B · Q8 · llama.cpp
+    modality: vlm
+    engine: llama_cpp
+    path: "/Volumes/AI-SSD/Models/Qwen3.8-27B-GGUF"
+    est_ram_gb: 35
+    tier: exclusive
+    idle_ttl_sec: 300
+    engine_config:
+      working_context: 32768
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      executable: "~/.local/lib/llama-current/llama-server"
+      context_size: 32768
+      extra_args: [--jinja, --reasoning-format, deepseek, --n-predict, "8192", --temp, "1.0", --top-p, "0.95", --top-k, "20", --min-p, "0.0"]
+  - id: qwen3.8-27b-mlx-4bit
+    name: Qwen3.8 27B · MLX 4-bit · oMLX
+    modality: vlm
+    engine: omlx
+    path: "/Volumes/AI-SSD/Models/Qwen3.8-27B-MLX-4bit"
+    est_ram_gb: 16.5
+    tier: warm
+    idle_ttl_sec: 600
+    requires_external_ssd: true
+    tags: [llm]
+    engine_config:
+      legacy_pi_context: 32768
+      working_context: 49152
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      context_size: 49152
+  - id: splash-qwen3.8-27b-4bit
+    name: Qwen3.8 27B · MLX 4-bit · Splash
+    modality: llm
+    engine: splash
+    path: "/Volumes/AI-SSD/Models/Qwen3.8-27B-MLX-4bit"
+    est_ram_gb: 19
+    tier: warm
+    idle_ttl_sec: 300
+    engine_config:
+      working_context: 49152
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      managed: true
+      remote_model: "mlx-community/Qwen3.8-27B-4bit"
+      client_aliases: ["mlx-community/Qwen3.8-27B-4bit"]
+      context_size: 49152
+      max_memory_gb: 36
+  - id: qwen-flash-next-splash
+    name: Qwen3.8 Flash-Next · Q2 · Splash
+    modality: vlm
+    engine: splash
+    path: "/Volumes/AI-SSD/Models/Splash-Flash-Next"
+    est_ram_gb: 40
+    tier: exclusive
+    idle_ttl_sec: 300
+    engine_config:
+      working_context: 204800
+      request_defaults: {max_tokens: 16384}
+      reasoning: true
+      managed: true
+      remote_model: "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF:Q2_0"
+      context_size: 204800
+      max_memory_gb: 36
+  - id: SC117-Qwen3.8-Flash-Next-Q2_0
+    name: Qwen3.8 Flash-Next · Q2 · Strata
+    modality: vlm
+    engine: strata
+    path: "/Volumes/AI-SSD/Models/Strata/Qwen3.8-Flash-Next/Q2_0"
+    est_ram_gb: 40
+    tier: exclusive
+    idle_ttl_sec: 300
+    engine_config:
+      working_context: 32768
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      config_file: "~/.local/share/strata/install/strata-q2_0.json"
+      context_size: 32768
+  - id: qwen3.8-flash-next-q2_0
+    name: Qwen3.8 Flash-Next · Q2 · Strata Extended
+    modality: llm
+    engine: strata
+    path: "/Volumes/AI-SSD/Models/Strata/Qwen3.8-Flash-Next-Extended/Q2_0"
+    est_ram_gb: 40
+    tier: exclusive
+    idle_ttl_sec: 300
+    engine_config:
+      working_context: 65536
+      request_defaults: {max_tokens: 16384}
+      reasoning: true
+      config_file: "~/.local/share/strata/install/strata-q2_0-extended.json"
+      context_size: 65536
+  - id: qwen3.6-35b-mlx
+    name: Qwen3.6 35B-A3B · MLX 4-bit · oMLX
+    modality: vlm
+    engine: omlx
+    path: "/Volumes/AI-SSD/Models/Qwen3.6-35B-A3B-MLX-4bit"
+    est_ram_gb: 21.0
+    tier: warm
+    idle_ttl_sec: 600
+    requires_external_ssd: true
+    tags: [llm, vlm]
+    engine_config:
+      working_context: 32768
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      client_aliases: [qwen35b]
+      context_size: 32768
+  - id: kimi-linear-uncensored
+    name: Kimi Linear 48B-A3B · Q4_K_M · llama.cpp
+    modality: llm
+    engine: llama_cpp
+    path: "/Volumes/AI-SSD/Models/Kimi-Linear-48B-A3B-GGUF"
+    est_ram_gb: 33
+    tier: exclusive
+    idle_ttl_sec: 300
+    engine_config:
+      working_context: 131072
+      request_defaults: {max_tokens: 16384}
+      reasoning: false
+      executable: "~/.local/lib/llama-current/llama-server"
+      context_size: 131072
+      extra_args: [--jinja, -fa, "on"]
+  - id: inkling-2-mini-strata
+    name: Inkling-2 Mini · SQ-20 · Strata
+    modality: vlm
+    engine: strata
+    path: "/Volumes/AI-SSD/Models/Inkling-2-Mini-Strata"
+    est_ram_gb: 20.0
+    tier: warm
+    idle_ttl_sec: 600
+    engine_config:
+      working_context: 40960
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      config_file: "~/.local/share/strata/install/strata-inkling-2-mini-sq-20.json"
+      client_aliases: [inkling-2-mini-sq-20]
+      model_name: "inkling-2-mini-sq-20"
+      context_size: 40960
+  - id: inkling-2-mini-sq-20-abliterated
+    name: Inkling-2 Mini Alt · SQ-20 · Strata
+    modality: vlm
+    engine: strata
+    path: "/Volumes/AI-SSD/Models/Inkling-2-Mini-Alt-Strata"
+    est_ram_gb: 21
+    tier: warm
+    idle_ttl_sec: 600
+    engine_config:
+      working_context: 40960
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      config_file: "~/.local/share/strata/install/strata-inkling-2-mini-alt.json"
+      context_size: 40960
+  - id: inkling-2-mini-gguf
+    name: Inkling-2 Mini · AD-Q4_K · llama.cpp
+    modality: vlm
+    engine: llama_cpp
+    path: "/Volumes/AI-SSD/Models/Inkling-2-Mini-GGUF"
+    est_ram_gb: 17.0
+    tier: warm
+    idle_ttl_sec: 600
+    requires_external_ssd: true
+    tags: [vlm]
+    engine_config:
+      working_context: 32768
+      request_defaults: {max_tokens: 8192}
+      reasoning: true
+      client_aliases: [inkling-2-mini]
+      model_file: "Inkling-2-Mini-AD-Q4_K.gguf"
+      mmproj_file: "mmproj-Inkling-2-Mini-F16.gguf"
+      context_size: 32768
+  - id: deepseek-v4.1-k158-agent
+    name: DeepSeek V4.1 K158 Agent · IQ1_S · llama.cpp
+    modality: llm
+    engine: llama_cpp
+    path: "/Volumes/AI-SSD/Models/DeepSeek-V4.1-Flash-K158-Agent"
+    est_ram_gb: 50.5
+    tier: exclusive
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [llm, agent, reasoning]
+    engine_config:
+      server_bin: "~/.local/lib/llama-cpp/llama-server"
+      model_file: "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf"
+      context_size: 65536
+      working_context: 65536
+      max_output_tokens: 4096
+      request_defaults: {max_tokens: 4096, repeat_penalty: 1.08, chat_template_kwargs: {enable_thinking: true}}
+      reasoning: true
+      gpu_layers: 99
+      extra_args: [-fa, "on", -ctk, q8_0, -ctv, q8_0, --temp, "0.5", --top-p, "0.95", --min-p, "0.05", --repeat-penalty, "1.08", --dry-multiplier, "0.8", --dry-base, "1.75", --dry-allowed-length, "3", --fit, "off", --jinja]
+  - id: deepseek-v4.1-k140-code
+    name: DeepSeek V4.1 K140 代码 · IQ1_S · llama.cpp
+    modality: llm
+    engine: llama_cpp
+    path: "/Volumes/AI-SSD/Models/DeepSeek-V4.1-Flash-K140-Code"
+    est_ram_gb: 50.5
+    tier: exclusive
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [llm, code]
+    engine_config:
+      server_bin: "~/.local/lib/llama-cpp/llama-server"
+      model_file: "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf"
+      draft_model_file: "dspark-DeepSeek-V4.1-Flash-1214-Q2_K.gguf"
+      context_size: 65536
+      working_context: 65536
+      max_output_tokens: 4096
+      request_defaults: {max_tokens: 4096, repeat_penalty: 1.08, chat_template_kwargs: {enable_thinking: false}}
+      reasoning: false
+      gpu_layers: 99
+      extra_args: [-ngld, "99", -fa, "on", -ctk, q8_0, -ctv, q8_0, --temp, "0.2", --top-p, "0.95", --min-p, "0.05", --repeat-penalty, "1.08", --dry-multiplier, "0.8", --dry-base, "1.75", --dry-allowed-length, "4", --fit, "off", --spec-type, draft-dspark, --spec-draft-n-max, "15", --jinja]
+  - id: deepseek-v4.1-k158-zh
+    name: DeepSeek V4.1 K158 中文 · IQ1_S · llama.cpp
+    modality: llm
+    engine: llama_cpp
+    path: "/Volumes/AI-SSD/Models/DeepSeek-V4.1-Flash-K158-ZH"
+    est_ram_gb: 50.5
+    tier: exclusive
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [llm, zh]
+    engine_config:
+      server_bin: "~/.local/lib/llama-cpp/llama-server"
+      model_file: "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf"
+      context_size: 65536
+      working_context: 65536
+      max_output_tokens: 4096
+      request_defaults: {max_tokens: 4096, repeat_penalty: 1.08, chat_template_kwargs: {enable_thinking: false}}
+      reasoning: false
+      gpu_layers: 99
+      extra_args: [-fa, "on", -ctk, q8_0, -ctv, q8_0, --temp, "0.6", --top-p, "0.95", --min-p, "0.05", --repeat-penalty, "1.08", --dry-multiplier, "0.8", --dry-base, "1.75", --dry-allowed-length, "2", --fit, "off", --jinja]
+  - id: minimax-h3-image
+    name: MiniMax H3 Image
+    modality: image
+    engine: h3metal
+    path: "/Volumes/AI-SSD/Models/h3metal/model"
+    est_ram_gb: 28.0
+    tier: exclusive
+    idle_ttl_sec: 180
+    requires_external_ssd: true
+    tags: [image]
+    engine_config:
+      request_defaults: {n: 1, size: 2048x2048}
+  - id: comfyui-workspace
+    name: ComfyUI Workspace
+    modality: image
+    engine: comfyui
+    path: "/Volumes/AI-SSD/Models/ComfyUI"
+    est_ram_gb: 24.0
+    tier: exclusive
+    idle_ttl_sec: 180
+  - id: whisper-large-v3-turbo
+    name: Whisper Large V3 Turbo
+    modality: asr
+    engine: faster_whisper
+    path: "/Volumes/AI-SSD/Models/Audio/faster-whisper-large-v3-turbo"
+    est_ram_gb: 2.5
+    tier: micro
+    idle_ttl_sec: 0
+    requires_external_ssd: true
+    tags: [asr]
+    engine_config:
+      request_defaults: {beam_size: 5}
+  - id: qwen3-tts-voicedesign
+    name: Qwen3 TTS VoiceDesign
+    modality: tts
+    engine: qwen3_tts
+    path: "/Volumes/AI-SSD/Models/Audio/Qwen3-TTS-VoiceDesign-4bit"
+    est_ram_gb: 3.5
+    tier: warm
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [tts]
+    engine_config:
+      request_defaults: {max_tokens: 2048, temperature: 0.75}
+      python_executable: "~/.local/share/tarmac/audio-venv/bin/python"
+  - id: glm-ocr
+    name: GLM OCR
+    modality: ocr
+    engine: ocr
+    path: "/Volumes/AI-SSD/Models/OCR/GLM-OCR"
+    est_ram_gb: 4.5
+    tier: warm
+    idle_ttl_sec: 300
+    requires_external_ssd: true
+    tags: [ocr]
+    engine_config:
+      request_defaults: {prompt: "Text Recognition:"}
+      python_executable: "~/AI/ComfyUI/.venv/bin/python"
+  - id: h3capp-video
+    name: H3cApp Video
+    modality: video
+    engine: h3capp
+    path: "/Volumes/AI-SSD/Models/H3cApp"
+    est_ram_gb: 30.0
+    tier: exclusive
+    idle_ttl_sec: 120
+    requires_external_ssd: true
+    tags: [video]
+    engine_config:
+      request_defaults: {seconds: 5, steps: 6}
+  - id: laya-mlx-systemone
+    name: Laya System-One 决策核 · MLX FP16 · Laya
+    modality: decision
+    engine: laya_mlx
+    path: "~/.local/share/laya-jev/models"
+    est_ram_gb: 0.95
+    tier: micro
+    idle_ttl_sec: 600
+    policy: pinned_coop
+    allocation: pinned_coop
+    quantization: FP16
+    requires_external_ssd: false
+    tags: [decision, router, jev, fast-jev-compaction]
+    engine_config:
+      base_url: "http://127.0.0.1:18088"
+      launchd_label: "local.tarmac.laya-jev"
+      archive_path: "/Volumes/AI-SSD/Models/Laya-MLX"
+      models: [laya-multilingual-mlx, laya-typed-decisions-mlx]

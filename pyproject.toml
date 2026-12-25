@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tarmac"
+version = "0.7.6"
+description = "Local multimodal AI unified-memory runway, OpenAI-compatible gateway, and MCP control plane for Apple Silicon macOS."
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "anyio", "fastapi", "uvicorn[standard]", "pydantic>=2.7", "pyyaml",
+    "httpx", "typer", "rich", "aiosqlite", "python-multipart", "mcp>=1.13,<2",
+]
+
+[project.urls]
+Homepage = "https://github.com/gkgy/tarmac"
+Repository = "https://github.com/gkgy/tarmac"
+Releases = "https://github.com/gkgy/tarmac/releases"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "ruff"]
+
+[project.scripts]
+tarmac = "tarmac.cli:app"
+tarmacd = "tarmac.gateway.app:main"
+legion = "tarmac.cli:app"
+legiond = "tarmac.gateway.app:main"
+tarmac-mcp = "tarmac.mcp.server:main"
+legion-mcp = "tarmac.mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tarmac"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

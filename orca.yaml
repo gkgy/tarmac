@@ -1,0 +1,56 @@
+# Orca worktree configuration for Tarmac (ai).
+# Reuses the primary checkout's .venv via symlink without copying or reinstalling
+# dependencies onto internal disk /, while keeping data/ isolated per worktree.
+# Note: To avoid mutating the shared primary .venv editable install, run tests in
+# child worktrees with `PYTHONPATH=src .venv/bin/pytest` (or `uv run --no-sync`).
+
+worktree:
+  sharedDirectories:
+    - .venv
+
+setupAgentStartupPolicy: wait-for-setup
+
+scripts:
+  setup: |
+    set -eu
+
+    # Keep an already-working .venv untouched.
+    if [ -x ".venv/bin/python" ]; then
+      exit 0
+    fi
+
+    # Never clobber an existing non-broken .venv path in an existing workspace.
+    if [ -e ".venv" ]; then
+      echo "ai setup: .venv exists without bin/python; leaving existing path untouched." >&2
+      exit 0
+    fi
+
+    # Prefer symlinking the primary checkout's .venv when available.
+    if [ -n "${ORCA_ROOT_PATH:-}" ] && [ "${ORCA_ROOT_PATH}" != "$(pwd -P)" ] && [ -x "${ORCA_ROOT_PATH}/.venv/bin/python" ]; then
+      ln -sfn "${ORCA_ROOT_PATH}/.venv" .venv
+      exit 0
+    fi
+
+    # Fallback: recreate .venv via uv with external SSD cache (never pollute internal disk /).
+    if ! command -v uv >/dev/null 2>&1; then
+      echo "ai setup: primary .venv missing and uv not found; skipping." >&2
+      exit 0
+    fi
+
+    UV_CACHE_DIR="${UV_CACHE_DIR:-/Volumes/AI-SSD/Caches/uv}"
+    if [ "${UV_CACHE_DIR}" = "/Volumes/AI-SSD/Caches/uv" ] && [ ! -d "/Volumes/AI-SSD" ]; then
+      echo "ai setup: primary .venv missing and /Volumes/AI-SSD not mounted; skipping uv sync to protect internal disk /." >&2
+      exit 0
+    fi
+
+    if [ -L ".venv" ] && [ ! -e ".venv" ]; then
+      rm -f .venv
+    fi
+
+    export UV_CACHE_DIR
+    mkdir -p "${UV_CACHE_DIR}"
+    if [ -f "uv.lock" ]; then
+      uv sync --frozen
+    else
+      uv sync
+    fi

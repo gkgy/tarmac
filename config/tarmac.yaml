@@ -1,0 +1,30 @@
+sync_orca_models: true
+shared_gateway: true
+external_coordination: false
+external_launchctl_stop: false
+tool_loop_guard: true
+server:
+  host: "127.0.0.1"
+  port: 19000
+memory:
+  total_system_gb: 64.0
+  soft_budget_gb: 38.0
+  hard_budget_gb: 52.0
+  micro_budget_gb: 4.0
+  system_reserve_gb: 12.0
+  reaper_interval_sec: 15
+  drain_timeout_sec: 60
+  enforce_live_pressure: true
+  swap_hard_limit_gb: 32.0
+storage:
+  external_root: "/Volumes/AI-SSD"
+  models_root: "/Volumes/AI-SSD/Models"
+  caches_root: "/Volumes/AI-SSD/Caches"
+  outputs_root: "/Volumes/AI-SSD/Outputs/tarmac"
+  min_free_gb: 20.0
+database:
+  path: "data/tarmac.sqlite3"
+night_rest:
+  enabled: true
+  start_hour: 1
+  end_hour: 7
