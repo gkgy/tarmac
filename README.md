@@ -4,7 +4,7 @@
 
 # Tarmac
 
-**Apple Silicon macOS 本地多模态 AI 统一内存跑道、OpenAI 兼容网关与 MCP 控制面（v0.7.6）**
+**Apple Silicon macOS 本地多模态 AI 统一内存跑道、OpenAI 兼容网关与 MCP 控制面（v0.7.7）**
 
 [中文说明](#中文说明) · [English](#english) · [Agent Skill (`SKILL.md`)](SKILL.md) · [Releases](https://github.com/gkgy/tarmac/releases/latest) · [License (`MITNC-1.0`)](LICENSE)
 
@@ -17,13 +17,13 @@
 **中文版：**
 
 ```text
-请读取 https://github.com/gkgy/tarmac 的 README.md 与 SKILL.md，帮我在这台 Apple Silicon Mac 上下载并校验最新 Release（v0.7.6）的 Tarmac-v0.7.6-Installer.dmg，安装到 /Applications/Tarmac.app 并启动 127.0.0.1:19000 网关；然后运行 tarmac status --json 与 tarmac scan --json 扫描本机已有模型，先用 tarmac onboard --dry-run --json 给我看预览清单，待我确认后再收录并把 ~/.local/bin/tarmac mcp 与 Skill 接入当前客户端。
+请读取 https://github.com/gkgy/tarmac 的 README.md 与 SKILL.md，帮我在这台 Apple Silicon Mac 上下载并校验最新 Release（v0.7.7）的 Tarmac-v0.7.7-Installer.dmg，安装到 /Applications/Tarmac.app 并启动 127.0.0.1:19000 网关；然后运行 tarmac status --json 与 tarmac scan --json 扫描本机已有模型，先用 tarmac onboard --dry-run --json 给我看预览清单，待我确认后再收录并把 ~/.local/bin/tarmac mcp 与 Skill 接入当前客户端。
 ```
 
 **English:**
 
 ```text
-Read README.md and SKILL.md from https://github.com/gkgy/tarmac, download and verify Tarmac-v0.7.6-Installer.dmg against SHA256SUMS.txt on this Apple Silicon Mac, install /Applications/Tarmac.app and start the local 127.0.0.1:19000 gateway, then run `tarmac status --json`, `tarmac scan --json`, and `tarmac onboard --dry-run --json` for my confirmation before onboarding local models and wiring `~/.local/bin/tarmac mcp` plus the Tarmac Skill into this client.
+Read README.md and SKILL.md from https://github.com/gkgy/tarmac, download and verify Tarmac-v0.7.7-Installer.dmg against SHA256SUMS.txt on this Apple Silicon Mac, install /Applications/Tarmac.app and start the local 127.0.0.1:19000 gateway, then run `tarmac status --json`, `tarmac scan --json`, and `tarmac onboard --dry-run --json` for my confirmation before onboarding local models and wiring `~/.local/bin/tarmac mcp` plus the Tarmac Skill into this client.
 ```
 
 ---
@@ -68,20 +68,20 @@ Tarmac 在本机 `127.0.0.1:19000` 提供一层统一的调度与控制面：
 
 #### 1. 下载 DMG、核对校验并启动网关
 
-可从 [GitHub Releases 最新版](https://github.com/gkgy/tarmac/releases/latest) 手动下载，或直接执行以下命令安装 `v0.7.6`：
+可从 [GitHub Releases 最新版](https://github.com/gkgy/tarmac/releases/latest) 手动下载，或直接执行以下命令安装 `v0.7.7`：
 
 ```sh
 # 下载离线安装包与 SHA-256 校验文件
-curl -fL -o /tmp/Tarmac-v0.7.6-Installer.dmg \
-  https://github.com/gkgy/tarmac/releases/download/v0.7.6/Tarmac-v0.7.6-Installer.dmg
+curl -fL -o /tmp/Tarmac-v0.7.7-Installer.dmg \
+  https://github.com/gkgy/tarmac/releases/download/v0.7.7/Tarmac-v0.7.7-Installer.dmg
 curl -fL -o /tmp/SHA256SUMS.txt \
-  https://github.com/gkgy/tarmac/releases/download/v0.7.6/SHA256SUMS.txt
+  https://github.com/gkgy/tarmac/releases/download/v0.7.7/SHA256SUMS.txt
 
 # 校验完整性
 (cd /tmp && shasum -a 256 -c SHA256SUMS.txt)
 
 # 挂载镜像、安装到 /Applications 并卸载镜像（也可双击 DMG 拖入 Applications）
-hdiutil attach /tmp/Tarmac-v0.7.6-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
+hdiutil attach /tmp/Tarmac-v0.7.7-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
 cp -R /tmp/tarmac-dmg/Tarmac.app /Applications/
 hdiutil detach /tmp/tarmac-dmg
 
@@ -179,7 +179,7 @@ uv run tarmac up --mock   # 无真实权重时用 Mock 引擎预览控制台与�
 
 # 构建离线 Apple Silicon DMG（需 Xcode Command Line Tools）
 TARMAC_BUILD_VOLUME=/Volumes/AI-SSD TARMAC_BUILD_PYTHON="$(uv run which python)" \
-  scripts/build_dmg.sh /Volumes/AI-SSD/Outputs/tarmac/v0.7.6-dist
+  scripts/build_dmg.sh /Volumes/AI-SSD/Outputs/tarmac/v0.7.7-dist
 ```
 
 新机器首次使用默认读写 `~/.tarmac`（可通过 `TARMAC_CONFIG_DIR` 覆盖）；仓库内 `config/tarmac.yaml` 与 `config/models.yaml` 为脱敏后的开箱示例配置。
@@ -210,15 +210,15 @@ Running multiple local AI stacks on a single Apple Silicon Mac (Ollama, LM Studi
 ### Quick Install & Agent Onboarding (Verified Against `src/tarmac/cli.py`)
 
 ```sh
-# 1. Download v0.7.6 DMG & SHA256SUMS (or grab latest from https://github.com/gkgy/tarmac/releases/latest)
-curl -fL -o /tmp/Tarmac-v0.7.6-Installer.dmg \
-  https://github.com/gkgy/tarmac/releases/download/v0.7.6/Tarmac-v0.7.6-Installer.dmg
+# 1. Download v0.7.7 DMG & SHA256SUMS (or grab latest from https://github.com/gkgy/tarmac/releases/latest)
+curl -fL -o /tmp/Tarmac-v0.7.7-Installer.dmg \
+  https://github.com/gkgy/tarmac/releases/download/v0.7.7/Tarmac-v0.7.7-Installer.dmg
 curl -fL -o /tmp/SHA256SUMS.txt \
-  https://github.com/gkgy/tarmac/releases/download/v0.7.6/SHA256SUMS.txt
+  https://github.com/gkgy/tarmac/releases/download/v0.7.7/SHA256SUMS.txt
 (cd /tmp && shasum -a 256 -c SHA256SUMS.txt)
 
 # 2. Install /Applications/Tarmac.app, user CLI wrappers (~/.local/bin/tarmac*), and start 127.0.0.1:19000
-hdiutil attach /tmp/Tarmac-v0.7.6-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
+hdiutil attach /tmp/Tarmac-v0.7.7-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
 cp -R /tmp/tarmac-dmg/Tarmac.app /Applications/
 hdiutil detach /tmp/tarmac-dmg
 /Applications/Tarmac.app/Contents/Resources/bootstrap.sh install

@@ -3,24 +3,24 @@ name: tarmac
 description: 在 Apple Silicon macOS 上通过本机 Tarmac 网关（127.0.0.1:19000）安装、扫描、收录、调度本地多模态模型并接入 MCP/OpenAI 客户端。
 ---
 
-# Tarmac 本地模型调度技能（v0.7.6）
+# Tarmac 本地模型调度技能（v0.7.7）
 
 ## 0. 未安装时的自助安装流程
 
 当本机尚未安装 `~/.local/bin/tarmac` 时，先取得用户确认，再按顺序执行：
 
 ```sh
-# 1. 下载最新 v0.7.6 DMG 与校验文件（Release 页面：https://github.com/gkgy/tarmac/releases/latest）
-curl -fL -o /tmp/Tarmac-v0.7.6-Installer.dmg \
-  https://github.com/gkgy/tarmac/releases/download/v0.7.6/Tarmac-v0.7.6-Installer.dmg
+# 1. 下载最新 v0.7.7 DMG 与校验文件（Release 页面：https://github.com/gkgy/tarmac/releases/latest）
+curl -fL -o /tmp/Tarmac-v0.7.7-Installer.dmg \
+  https://github.com/gkgy/tarmac/releases/download/v0.7.7/Tarmac-v0.7.7-Installer.dmg
 curl -fL -o /tmp/SHA256SUMS.txt \
-  https://github.com/gkgy/tarmac/releases/download/v0.7.6/SHA256SUMS.txt
+  https://github.com/gkgy/tarmac/releases/download/v0.7.7/SHA256SUMS.txt
 
 # 2. 核对 SHA-256
 (cd /tmp && shasum -a 256 -c SHA256SUMS.txt)
 
 # 3. 挂载 DMG、复制 Tarmac.app 到 /Applications 并卸载镜像
-hdiutil attach /tmp/Tarmac-v0.7.6-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
+hdiutil attach /tmp/Tarmac-v0.7.7-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
 cp -R /tmp/tarmac-dmg/Tarmac.app /Applications/
 hdiutil detach /tmp/tarmac-dmg
 

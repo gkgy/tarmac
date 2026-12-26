@@ -9,11 +9,11 @@ arg = sys.argv[1]
 override = os.environ.get("TARMAC_BUILD_VOLUME")
 if override:
     root = Path(override).expanduser().resolve()
-    p = Path(arg).resolve() if arg else (root / "Outputs/tarmac/v0.7.6-dist")
+    p = Path(arg).resolve() if arg else (root / "Outputs/tarmac/v0.7.7-dist")
     s = StorageConfig(external_root=root, models_root=root/"Models", caches_root=root/"Caches", outputs_root=p, min_free_gb=5.0)
 else:
     s = load_tarmac_config().storage
-    p = Path(arg).resolve() if arg else (s.outputs_root / "v0.7.6-dist")
+    p = Path(arg).resolve() if arg else (s.outputs_root / "v0.7.7-dist")
     if not (VolumeGuard(s).status().healthy and p.is_relative_to(s.external_root.resolve())) and len(p.parts) >= 3 and p.parts[1] == "Volumes":
         root = Path("/", p.parts[1], p.parts[2])
         s = StorageConfig(external_root=root, models_root=root/"Models", caches_root=root/"Caches", outputs_root=p, min_free_gb=5.0)

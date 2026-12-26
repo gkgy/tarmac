@@ -16,7 +16,7 @@ from tarmac.core.launcher import _write_bundle
 from tarmac.core.volume import VolumeGuard
 
 REPO = Path(__file__).resolve().parents[1]
-IMAGE = "Tarmac-v0.7.6-Installer.dmg"
+IMAGE = "Tarmac-v0.7.7-Installer.dmg"
 
 
 def _resolve_build_storage(output: Path) -> StorageConfig:
@@ -126,7 +126,7 @@ def build(output):
         forbidden = [str(Path.home()), storage.external_root.name]
         print("Stage scan:", assert_clean(stage, forbidden), "files", flush=True)
         image = Path(temp) / IMAGE
-        run("hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "UDZO", "-volname", "Tarmac 0.7.6",
+        run("hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "UDZO", "-volname", "Tarmac 0.7.7",
             "-srcfolder", stage, image)
         result = plistlib.loads(subprocess.check_output(["hdiutil", "attach", "-plist", "-readonly", "-nobrowse",
                                                        "-noautoopen", str(image)]))

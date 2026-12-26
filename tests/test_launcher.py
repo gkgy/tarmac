@@ -240,7 +240,7 @@ def test_install_launcher_bundle_wrappers_and_owned_uninstall(tmp_path, launcher
     assert info["CFBundleIdentifier"] == "local.tarmac.launcher"
     assert info["CFBundleName"] == info["CFBundleDisplayName"] == info["CFBundleIconFile"] == "Tarmac"
     assert info["CFBundleExecutable"] == "Tarmac"
-    assert (info["CFBundleShortVersionString"], info["CFBundleVersion"]) == ("0.7.6", "0.7.6")
+    assert (info["CFBundleShortVersionString"], info["CFBundleVersion"]) == ("0.7.7", "0.7.7")
     resources = contents / "Resources"
     assert (resources / "Airfield.js").read_bytes() == (Path(launcher.__file__).parents[1] / "desktop/Airfield.js").read_bytes()
     for tier in ("exclusive", "warm", "micro"):

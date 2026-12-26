@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 import logging
+import math
 import os
 import subprocess
 import time
@@ -41,6 +42,8 @@ from tarmac.core.managed import sweep_orphans
 from tarmac.core.memory import probe_memory
 from tarmac.core.parameters import recommendation
 from tarmac.core.scheduler import (
+    DEFAULT_BUSY_RETRY_AFTER_SEC,
+    MAX_RETRY_AFTER_SEC,
     AdapterBusyError,
     AdapterOperationError,
     ContextLengthExceeded,
@@ -255,6 +258,24 @@ class UpgradeRequest(BaseModel):
     dry_run: StrictBool = True
 
 
+def _retry_after_header(exc: Exception) -> str | None:
+    if not isinstance(exc, (DrainTimeoutError, ModelBusyError)):
+        return None
+    default = getattr(exc, "default_retry_after", DEFAULT_BUSY_RETRY_AFTER_SEC)
+    raw = getattr(exc, "retry_after", None)
+    if (
+        raw is None
+        or isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw < 0
+    ):
+        seconds = default
+    else:
+        seconds = math.ceil(raw)
+    return str(min(seconds, MAX_RETRY_AFTER_SEC))
+
+
 def _loopback(host: str | None) -> bool:
     if host == "localhost":
         return True
@@ -319,7 +340,7 @@ def create_app(
         await identify_activity(http)
         request_source.set(metadata.get()["source"])
 
-    app = FastAPI(title="Tarmac", version="0.7.6", lifespan=lifespan, dependencies=[Depends(identify_source)])
+    app = FastAPI(title="Tarmac", version="0.7.7", lifespan=lifespan, dependencies=[Depends(identify_source)])
     app.state.scheduler = scheduler
     app.state.jobs = jobs
     app.state.worker = worker
@@ -339,7 +360,12 @@ def create_app(
                 error["upstream_status"] = 507
             if isinstance(exc, MemoryBudgetError):
                 error.update(blockers=exc.blockers, guidance=exc.guidance)
-            return JSONResponse({"error": error}, status_code=code)
+            headers: dict[str, str] | None = None
+            if code == 409:
+                retry_after = _retry_after_header(exc)
+                if retry_after is not None:
+                    headers = {"Retry-After": retry_after}
+            return JSONResponse({"error": error}, status_code=code, headers=headers)
 
         app.add_exception_handler(error_type, handler)
 
@@ -595,7 +621,11 @@ def create_app(
         try:
             await asyncio.to_thread(splash_control.apply, key_file, body.minutes)
         except splash_control.PolicyError as error:
-            raise HTTPException(409 if str(error) == "busy" else 503, str(error)) from error
+            if str(error) == "busy":
+                raise HTTPException(
+                    409, str(error), headers={"Retry-After": str(DEFAULT_BUSY_RETRY_AFTER_SEC)},
+                ) from error
+            raise HTTPException(503, str(error)) from error
         except (httpx.HTTPError, OSError, ValueError, subprocess.SubprocessError) as error:
             raise HTTPException(503, "unavailable") from error
         return splash_control.describe(key_file)
@@ -674,8 +704,12 @@ def create_app(
             raise HTTPException(409, str(exc)) from None
         except VolumeUnavailableError:
             raise HTTPException(503, "External SSD or cache isolation unavailable") from None
-        except (DrainTimeoutError, ModelBusyError):
-            raise HTTPException(409, "Loaded models could not drain for engine maintenance") from None
+        except (DrainTimeoutError, ModelBusyError) as exc:
+            retry_after = _retry_after_header(exc)
+            headers = {"Retry-After": retry_after} if retry_after is not None else None
+            raise HTTPException(
+                409, "Loaded models could not drain for engine maintenance", headers=headers,
+            ) from None
         except AdapterOperationError:
             raise HTTPException(502, "Engine could not unload a loaded model") from None
 

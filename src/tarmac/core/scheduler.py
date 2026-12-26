@@ -78,12 +78,25 @@ class MemoryBudgetError(SchedulerError):
         return f"{super().__str__()}.{detail} {self.guidance}"
 
 
+DEFAULT_BUSY_RETRY_AFTER_SEC = 5
+DEFAULT_DRAIN_TIMEOUT_RETRY_AFTER_SEC = 15
+MAX_RETRY_AFTER_SEC = 60
+
+
 class DrainTimeoutError(SchedulerError):
-    pass
+    default_retry_after: int = DEFAULT_DRAIN_TIMEOUT_RETRY_AFTER_SEC
+
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class ModelBusyError(SchedulerError):
-    pass
+    default_retry_after: int = DEFAULT_BUSY_RETRY_AFTER_SEC
+
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class AdapterOperationError(SchedulerError):
@@ -102,7 +115,17 @@ class IncompleteStream(RuntimeError):
 
 
 class AdapterBusyError(AdapterOperationError, ModelBusyError):
-    pass
+    default_retry_after: int = DEFAULT_BUSY_RETRY_AFTER_SEC
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        upstream_status: int | None = None,
+        retry_after: float | None = None,
+    ):
+        AdapterOperationError.__init__(self, message, upstream_status=upstream_status)
+        self.retry_after = retry_after
 
 
 _MAX_PREFILL_WARM_PER_MODEL = 256

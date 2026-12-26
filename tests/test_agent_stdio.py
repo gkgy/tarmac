@@ -34,7 +34,7 @@ async def test_isolated_cli_stdio_scan_onboard_status_policy(tmp_path):
         model_id = next(m["id"] for m in scan["candidates"] if m["path"] == str(file))
         onboard = await call("tarmac_onboard_models", ids=[model_id], sources=["gguf"])
         assert onboard["added"] == [model_id]
-        assert (await call("tarmac_status"))["version"] == "0.7.6"
+        assert (await call("tarmac_status"))["version"] == "0.7.7"
         assert (await call("tarmac_set_model_policy", model_id=model_id, policy="background"))["policy"] == "background"
         model = (await call("tarmac_list_models"))["data"][0]
         assert model["policy"] == "background" and not model["loaded"]

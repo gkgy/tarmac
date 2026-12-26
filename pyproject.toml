@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tarmac"
-version = "0.7.6"
+version = "0.7.7"
 description = "Local multimodal AI unified-memory runway, OpenAI-compatible gateway, and MCP control plane for Apple Silicon macOS."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"

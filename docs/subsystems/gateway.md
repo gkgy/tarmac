@@ -22,7 +22,7 @@
 ## 3. 不变量与常见陷阱（Invariants）
 1. **同步与异步调用**：`POST /v1/videos/generations` 默认返回 202 和任务记录，设置 `async_mode: false` 可等待生成结果。尺寸支持 H3cApp 预设（如 `smallSquare`）和应用允许的 `宽x高`。生图可由 `POST /api/jobs` 提交。通过 `GET /api/jobs/{id}` 查询 `phase`、`progress`、`error` 和 `result`，媒体结果包含文件路径。
 2. **上传大小限制**：`POST /v1/ocr` 接受 JSON 的 `model`、`path` 或 `image_base64`、可选 `prompt`，也接受 multipart 的 `model`、`file`、可选 `prompt`。图片和音频的上传上限均为 25 MiB，服务端在读取请求体时检查大小。
-3. **错误语义清晰**：缺失模型返回 `404`，未配置引擎/内存不足/外盘未挂载返回 `503`，槽位忙碌或 Drain 超时返回 `409`，底层引擎调用失败返回 `502`。
+3. **错误语义清晰**：缺失模型返回 `404`，未配置引擎/内存不足/外盘未挂载返回 `503`，槽位忙碌或 Drain 超时返回 `409`，底层引擎调用失败返回 `502`。可重试的瞬态 `409` 响应按 RFC 9110 附带非负整数秒 `Retry-After` 头（`ModelBusyError` / `AdapterBusyError` 及 Splash 忙碌锁默认 `5` 秒，`DrainTimeoutError` 默认 `15` 秒，支持异常实例 `retry_after` 覆盖并上限钳位至 `60` 秒）；升级失败/拒绝与目录策略前置冲突等不可重试 `409` 不附带 `Retry-After`。
 4. **CLI 实机调用**：`tarmac up` 默认注册真实引擎，`tarmac up --mock` 提供模拟版本。`tarmac run MODEL [PROMPT] --payload 'JSON'` 使用运行中的网关 `/api/invoke`，加 `--direct` 则在当前进程使用本地租约并在结束后驱逐。ASR 和 OCR 的位置参数为输入路径，OCR 也支持 `--path` 和 `--prompt`。
 5. **MCP**：`tarmac-mcp` 通过 stdio 提供 12 个工具，以 `TARMAC_BASE_URL` 调用运行中的网关，默认 `http://127.0.0.1:19000`。`--direct` 在同一进程运行调度器、队列和 worker，默认队列为 `data/tarmac-mcp.db`。每个进程独立管理租约，集中调度时让 MCP 客户端共用同一个网关。新增的 `tarmac_doctor` 和 `tarmac_upgrade_plan` 均为只读操作。
 6. **迁移兼容性**：旧命令 `legion`、`legiond`、`legion-mcp` 暂时保留。音频响应使用 `X-Tarmac-Output-Path`，并同时提供 `X-Legion-Output-Path`。

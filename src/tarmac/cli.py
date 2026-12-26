@@ -87,7 +87,7 @@ def _fail(message: str) -> None:
 def options(ctx: typer.Context, version: bool = typer.Option(False, "--version", is_eager=True),
             structured: bool = typer.Option(False, "--json")):
     if version:
-        typer.echo("0.7.6")
+        typer.echo("0.7.7")
         raise typer.Exit()
     token = _json_mode.set(structured)
     ctx.call_on_close(lambda: _json_mode.reset(token))
