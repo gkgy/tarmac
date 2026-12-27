@@ -27,15 +27,15 @@
 
 ```yaml
 commands:
-  install: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv sync"
-  lint: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run ruff check src tests"
-  typecheck: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run python -m compileall -q src tests"
-  test_single: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run pytest -v <test_file>"
-  test_full: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run pytest -v"
-  cli_smoke: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run tarmac status && UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run tarmac models"
-  config_verify: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run tarmac verify-config"
-  snapshot_gate: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run tarmac snapshot capture -o /tmp/tarmac-before.json && UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run tarmac snapshot compare /tmp/tarmac-before.json"
-  mcp_stdio: "UV_CACHE_DIR=/Volumes/AI-SSD/Caches/uv uv run tarmac-mcp"
+  format: "gofmt -l cmd internal"
+  vet: "go vet ./..."
+  test_single: "go test -race -count=1 -v ./internal/<pkg>/..."
+  test_full: "go test -race -count=1 ./..."
+  build: "CGO_ENABLED=0 go build -trimpath -o ./bin/tarmac ./cmd/tarmac"
+  cli_smoke: "./bin/tarmac status && ./bin/tarmac models"
+  config_verify: "./bin/tarmac verify-config"
+  snapshot_gate: "./bin/tarmac snapshot capture -o /tmp/tarmac-before.json && ./bin/tarmac snapshot compare /tmp/tarmac-before.json"
+  mcp_stdio: "./bin/tarmac mcp"
 ```
 
 ## 4. T3 Code 并行与本机安全纪律
