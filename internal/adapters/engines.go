@@ -218,15 +218,37 @@ func prepareLlamaExtraArgs(modelID string, raw any, hasDraft bool) ([]string, ma
 
 type LlamaCppAdapter struct {
 	ManagedHTTPBase
+
+	remoteMu        sync.Mutex
+	remoteStates    map[string]*remoteLlamaState
+	flights         map[string]*remoteStartFlight
+	tcpProbeFn      func(ctx context.Context, addr string, timeout time.Duration) bool
+	sendWoLFn       func(broadcastAddr string, packet []byte) error
+	sshRunFn        func(ctx context.Context, args []string) (string, error)
+	wolPollEvery    time.Duration
+	wolRetryEvery   time.Duration
+	healthPollEvery time.Duration
+	probeTimeout    time.Duration
 }
 
 func NewLlamaCppAdapter(cfg config.StorageConfig) *LlamaCppAdapter {
 	return &LlamaCppAdapter{
 		ManagedHTTPBase: NewManagedHTTPBase(cfg, "llama_cpp", models.ModalityLLM, models.ModalityVLM),
+		remoteStates:    map[string]*remoteLlamaState{},
+		flights:         map[string]*remoteStartFlight{},
 	}
 }
 
 func (a *LlamaCppAdapter) Start(ctx context.Context, model models.ModelSpec) error {
+	if rawBase, exists := model.EngineConfig["base_url"]; exists && rawBase != nil {
+		if s, ok := rawBase.(string); !ok || strings.TrimSpace(s) != "" {
+			remoteCfg, err := ParseRemoteLlamaConfig(model)
+			if err != nil {
+				return err
+			}
+			return a.startRemote(ctx, model, remoteCfg)
+		}
+	}
 	gguf, err := resolveGGUF(model, "model_file", false, false)
 	if err != nil {
 		return err

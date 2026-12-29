@@ -4,17 +4,21 @@
 
 # Tarmac
 
-**Apple Silicon macOS 本地多模态 AI 统一内存跑道、OpenAI 兼容网关与 MCP 控制面（v1.0.0 · Pure Go + Native Swift）**
+**Apple Silicon macOS 本地多模态 AI 统一内存跑道、OpenAI 兼容网关与 MCP 控制面（v1.0.1 · Pure Go + Native Swift）**
 
-[中文说明](#中文说明) · [English](#english) · [Agent Skill (`SKILL.md`)](SKILL.md) · [Parity Checklist](docs/v1-go-parity-checklist.md) · [Releases](https://github.com/gkgy/tarmac/releases/latest) · [License (`MITNC-1.0`)](LICENSE)
+[中文说明](#中文说明) · [English](#english) · [Agent Skill (`SKILL.md`)](SKILL.md) · [Stress Benchmark](benchmarks/README.md) · [Parity Checklist](docs/v1-go-parity-checklist.md) · [Releases](https://github.com/gkgy/tarmac/releases/latest) · [License (`MITNC-1.0`)](LICENSE)
 
 ---
 
-## v1.0.0 核心架构升级 / What's New in v1.0.0
+## v1.0.1 更新要点 / What's New in v1.0.1
 
-- **纯 Go 单二进制后端（Zero Embedded Python）**：将 `v0.7.7` 的 Python 3.12 后端全量重写为 Apple Silicon `arm64` 静态/无外部运行库依赖的纯 Go 单二进制（`CGO_ENABLED=0`，内置纯 Go SQLite WAL 与 `//go:embed` WebUI），彻底移除安装包内原 2,400+ 个 Python 3.12 运行时文件。
-- **保留原生 Swift 桌面壳**：`Tarmac.app` 保留原生 macOS SwiftUI 菜单栏塔台与主窗口，与 Go 网关无缝衔接。
-- **100% 功能对齐**：完整保留全部 45+ HTTP/SSE 网关路由（含 `/v1/chat/completions` 零缓冲流式透传、`/v1/responses`、`/v1/systemone`、`/api/prefill`、可重试 HTTP 409 RFC 9110 `Retry-After`、AutoRouter、ToolLoopGuard、统一内存跑道、外接 SSD 守卫、六源发现、对外模型名总控台与多客户端同步/回滚）、全部 18 个 stdio MCP 工具及全部 24 条 CLI 子命令，无缝兼容既有 `~/.tarmac/tarmac.yaml` 与 `~/.tarmac/models.yaml`。
+- **并发边界与 KV-Cache 内存预算三项护栏**：
+  1. **卸载后 Metal Wired 页回落短轮询（`2.5s / 200ms`）**：驱逐独占模型后若仅因 macOS Metal wired 页异步释放尚未落回而瞬时触发 `wired_gb` 红线，调度器进入有界短轮询而非误报 `HTTP 503`。
+  2. **消除 `SlotDraining` 排空期 `transitionMu` 队头阻塞**：就绪槽位零阻塞放行，目标排空槽位快返 `HTTP 409 + Retry-After: 5`（实测同模型排空期探针由 `58.75s` 降至 `10 ms`，无关槽位 `2 ms` `HTTP 200`），独占争用超时仍精确返回 `HTTP 409 DrainTimeoutError + Retry-After: 15`。
+  3. **单模型可选并发与 KV 余量护栏（100% 向后兼容）**：`models.yaml` 新增可选 `max_concurrent`（超限快返 `HTTP 409 + Retry-After: 5`）与 `kv_headroom_gb`（并发余量不足退避或 `critical` 返 `503`）。
+- **可复现并发压测套件**：新增零第三方依赖的 [`benchmarks/kv_concurrency_stress.py`](benchmarks/kv_concurrency_stress.py) 与 [`benchmarks/README.md`](benchmarks/README.md)。
+- **局域网远程 `llama_cpp` 协同节点**：支持通过 `engine_config.base_url` 挂载局域网（RFC1918 防 SSRF）远程 `llama-server`，支持按需 Wake-on-LAN 唤醒、SSH 远程启停与闲置回收。
+- **纯 Go 单二进制 + 原生 Swift 桌面壳**：延续 `v1.0.0` 纯 Go `arm64`（`CGO_ENABLED=0`、零内嵌 Python）架构，完整保留 45+ HTTP/SSE 路由、18 个 stdio MCP 工具与 24 条 CLI 子命令，无缝兼容既有 `~/.tarmac/` 配置。
 
 ---
 
@@ -23,13 +27,13 @@
 **中文版：**
 
 ```text
-请读取 https://github.com/gkgy/tarmac 的 README.md 与 SKILL.md，帮我在这台 Apple Silicon Mac 上下载并校验最新 Release（v1.0.0）的 Tarmac-v1.0.0-Installer.dmg，安装到 /Applications/Tarmac.app 并启动 127.0.0.1:19000 网关；然后运行 tarmac status --json 与 tarmac scan --json 扫描本机已有模型，先用 tarmac onboard --dry-run --json 给我看预览清单，待我确认后再收录并把 ~/.local/bin/tarmac mcp 与 Skill 接入当前客户端。
+请读取 https://github.com/gkgy/tarmac 的 README.md 与 SKILL.md，帮我在这台 Apple Silicon Mac 上下载并校验最新 Release（v1.0.1）的 Tarmac-v1.0.1-Installer.dmg，安装到 /Applications/Tarmac.app 并启动 127.0.0.1:19000 网关；然后运行 tarmac status --json 与 tarmac scan --json 扫描本机已有模型，先用 tarmac onboard --dry-run --json 给我看预览清单，待我确认后再收录并把 ~/.local/bin/tarmac mcp 与 Skill 接入当前客户端。
 ```
 
 **English:**
 
 ```text
-Read README.md and SKILL.md from https://github.com/gkgy/tarmac, download and verify Tarmac-v1.0.0-Installer.dmg against SHA256SUMS.txt on this Apple Silicon Mac, install /Applications/Tarmac.app and start the local 127.0.0.1:19000 gateway, then run `tarmac status --json`, `tarmac scan --json`, and `tarmac onboard --dry-run --json` for my confirmation before onboarding local models and wiring `~/.local/bin/tarmac mcp` plus the Tarmac Skill into this client.
+Read README.md and SKILL.md from https://github.com/gkgy/tarmac, download and verify Tarmac-v1.0.1-Installer.dmg against SHA256SUMS.txt on this Apple Silicon Mac, install /Applications/Tarmac.app and start the local 127.0.0.1:19000 gateway, then run `tarmac status --json`, `tarmac scan --json`, and `tarmac onboard --dry-run --json` for my confirmation before onboarding local models and wiring `~/.local/bin/tarmac mcp` plus the Tarmac Skill into this client.
 ```
 
 ---
@@ -56,21 +60,21 @@ Read README.md and SKILL.md from https://github.com/gkgy/tarmac, download and ve
 ### 安装与快速上手
 
 ```sh
-# 1. 下载 v1.0.0 离线安装包与校验文件
-curl -fL -o /tmp/Tarmac-v1.0.0-Installer.dmg \
-  https://github.com/gkgy/tarmac/releases/download/v1.0.0/Tarmac-v1.0.0-Installer.dmg
+# 1. 下载 v1.0.1 离线安装包与校验文件
+curl -fL -o /tmp/Tarmac-v1.0.1-Installer.dmg \
+  https://github.com/gkgy/tarmac/releases/download/v1.0.1/Tarmac-v1.0.1-Installer.dmg
 curl -fL -o /tmp/SHA256SUMS.txt \
-  https://github.com/gkgy/tarmac/releases/download/v1.0.0/SHA256SUMS.txt
+  https://github.com/gkgy/tarmac/releases/download/v1.0.1/SHA256SUMS.txt
 (cd /tmp && shasum -a 256 -c SHA256SUMS.txt)
 
 # 2. 挂载并安装到 /Applications/Tarmac.app
-hdiutil attach /tmp/Tarmac-v1.0.0-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
+hdiutil attach /tmp/Tarmac-v1.0.1-Installer.dmg -readonly -nobrowse -mountpoint /tmp/tarmac-dmg
 cp -R /tmp/tarmac-dmg/Tarmac.app /Applications/
 hdiutil detach /tmp/tarmac-dmg
 
 # 3. 安装用户级 CLI（~/.local/bin/{tarmac,tarmacd,tarmac-mcp}）并启动 127.0.0.1:19000 网关
 /Applications/Tarmac.app/Contents/Resources/bootstrap.sh install
-~/.local/bin/tarmac --version   # 1.0.0
+~/.local/bin/tarmac --version   # 1.0.1
 
 # 4. 检查状态、六源扫描、预览并收录模型
 ~/.local/bin/tarmac status --json
@@ -99,7 +103,7 @@ GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build \
 ./tarmac up --mock
 
 # 构建离线 Apple Silicon DMG（需 Go 1.24+ 与 Xcode Command Line Tools）
-scripts/build_dmg.sh /Volumes/AI-SSD/Outputs/tarmac/v1.0.0-dist
+scripts/build_dmg.sh /Volumes/AI-SSD/Outputs/tarmac/v1.0.1-dist
 ```
 
 ---
@@ -110,7 +114,7 @@ scripts/build_dmg.sh /Volumes/AI-SSD/Outputs/tarmac/v1.0.0-dist
 
 ### What Tarmac Does
 
-**Tarmac v1.0.0** is a Pure Go (`arm64`) local multimodal AI control plane, unified-memory lease scheduler, and OpenAI-compatible gateway (`http://127.0.0.1:19000`) paired with a native macOS Swift desktop shell (`Tarmac.app`).
+**Tarmac v1.0.1** is a Pure Go (`arm64`) local multimodal AI control plane, unified-memory lease scheduler, and OpenAI-compatible gateway (`http://127.0.0.1:19000`) paired with a native macOS Swift desktop shell (`Tarmac.app`).
 
 - **Zero Embedded Python Runtime**: Rewritten from Python 3.12 to a single self-contained `darwin/arm64` Go binary (`CGO_ENABLED=0`) with embedded Pure Go SQLite WAL and `//go:embed` Runway WebUI — dramatically smaller DMG, millisecond cold starts, and minimal idle RSS.
 - **Unified-Memory Runway & Lease Scheduler**: Admission uses macOS kernel VM pressure (`kern.memorystatus_vm_pressure_level`), wired memory, and soft/hard budgets across `micro`, `warm`, and `exclusive` tiers, with idle TTL eviction, foreground preemption, RFC 9110 `Retry-After` on retryable HTTP 409, and one-click runway clearing.

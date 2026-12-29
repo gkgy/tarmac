@@ -94,3 +94,11 @@ H3cApp、Strata 和无法确认归属的安装使用手动升级流程。
 ## 0.7.0 本地收录与 Agent
 
 0.7.0 发现本地权重时按 GGUF 分片编号、完整缓存及实际字节统计。Ollama 使用定向 keep_alive=0，LM Studio 使用定向 lms unload。托管 Splash 使用独立回环端口和空闲时限，协同附接仅结束 Tarmac 的逻辑槽位。显式清空可对身份已核验的 Splash 请求软释放。Strata 优先使用本机已安装的配置。
+
+## 远程局域网 `llama_cpp` 与按需 WoL / 启停
+
+`llama_cpp` 适配器支持通过 `engine_config.base_url` 挂载局域网远程 `llama-server`（配合 `tier: cooperative` 与 `est_ram_gb: 0` 实现零本机显存占用且与本机 `exclusive`/`warm` 槽位互不驱逐）：
+
+- **安全边界（防 SSRF）**：`base_url` 经 `LANOrLoopbackOrigin` 严格校验，仅允许 `http://`/`https://` 下的回环地址、RFC1918 私网（`10/8`、`172.16/12`、`192.168/16`）、`169.254/16` 与 `*.local`，拒绝公网 IP/域名、userinfo、路径、查询串、片段与非法端口；远程主机 `ActiveHTTPPort` 返回 `nil` 以免误作本机端口探测。
+- **配置字段**：`base_url`、`alias`、`startup_timeout`（默认 `120`s）、`wol_mac`（`XX:XX:XX:XX:XX:XX` 或 `XX-XX-XX-XX-XX-XX`）、`wol_broadcast`（默认 `255.255.255.255:9`，仅限广播或 RFC1918 IPv4）、`wol_timeout_sec`（默认 `45`s，上限 `180`s）、`wol_probe_port`（默认 `22`）、`ssh_host`（严格限制安全字符集 `[A-Za-z0-9][A-Za-z0-9._-]*`）、结构化 `remote_start`（`executable`、`args`、`workdir`、`log_file`、`pid_file`、`os`、`env`）与 `remote_stop_on_idle`（配置 `ssh_host` + `remote_start` 时默认 `true`）。
+- **生命周期与防注入**：按模型 ID 维护单飞锁；在线时零开销直连，离线时先发 102 字节 WoL 魔术包唤醒并探测 TCP，再通过固定安全参数的 `ssh` 执行无注入远程启动（Windows 侧使用 UTF-16LE Base64 的 PowerShell `-EncodedCommand` + Base64 JSON 传参，POSIX 侧严格单引号转义）。闲置超过 `idle_ttl_sec` 或执行 `tarmac evict --model <id>` 时优雅停机并校验进程名；远端已休眠时 `Stop` 幂等返回，下次请求经 `Health()` 失活检测自动重新唤醒拉起。

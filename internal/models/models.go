@@ -39,13 +39,14 @@ func ValidModality(m Modality) bool {
 type ResidencyTier string
 
 const (
-	TierMicro     ResidencyTier = "micro"
-	TierWarm      ResidencyTier = "warm"
-	TierExclusive ResidencyTier = "exclusive"
+	TierMicro       ResidencyTier = "micro"
+	TierWarm        ResidencyTier = "warm"
+	TierExclusive   ResidencyTier = "exclusive"
+	TierCooperative ResidencyTier = "cooperative"
 )
 
 func ValidTier(t ResidencyTier) bool {
-	return t == TierMicro || t == TierWarm || t == TierExclusive
+	return t == TierMicro || t == TierWarm || t == TierExclusive || t == TierCooperative
 }
 
 // SlotState enumerates lifecycle states for a loaded slot.
@@ -85,6 +86,8 @@ type ModelSpec struct {
 	Source             *string        `yaml:"source,omitempty" json:"source"`
 	RequiresExternalSD *bool          `yaml:"requires_external_ssd,omitempty" json:"requires_external_ssd"`
 	Tags               []string       `yaml:"tags,omitempty" json:"tags"`
+	MaxConcurrent      *int           `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+	KVHeadroomGB       *float64       `yaml:"kv_headroom_gb,omitempty" json:"kv_headroom_gb,omitempty"`
 	ServerBinTop       *string        `yaml:"server_bin,omitempty" json:"-"`
 	EngineConfig       map[string]any `yaml:"engine_config,omitempty" json:"engine_config,omitempty"`
 }
@@ -97,7 +100,7 @@ func (m *ModelSpec) Normalize() {
 		m.Allocation = "on_demand"
 	}
 	if m.RequiresExternalSD == nil {
-		v := true
+		v := !m.IsRemoteLlamaCpp()
 		m.RequiresExternalSD = &v
 	}
 	if m.Tags == nil {
@@ -115,9 +118,23 @@ func (m *ModelSpec) Normalize() {
 
 func (m ModelSpec) RequiresExternalSSD() bool {
 	if m.RequiresExternalSD == nil {
-		return true
+		return !m.IsRemoteLlamaCpp()
 	}
 	return *m.RequiresExternalSD
+}
+
+// IsRemoteLlamaCpp reports whether this model uses a remote/LAN llama_cpp endpoint via engine_config.base_url.
+func (m ModelSpec) IsRemoteLlamaCpp() bool {
+	if m.Engine != "llama_cpp" || m.EngineConfig == nil {
+		return false
+	}
+	raw, ok := m.EngineConfig["base_url"].(string)
+	return ok && strings.TrimSpace(raw) != ""
+}
+
+// AllowsZeroLocalRAM reports whether this model may declare est_ram_gb == 0 (remote or cooperative off-host).
+func (m ModelSpec) AllowsZeroLocalRAM() bool {
+	return m.Tier == TierCooperative || m.IsRemoteLlamaCpp()
 }
 
 func (m ModelSpec) ExpandedPath() string {
@@ -151,6 +168,96 @@ func (m ModelSpec) ClientAliases() []string {
 	return nil
 }
 
+func parsePositiveIntConfig(raw any) (int, error) {
+	switch v := raw.(type) {
+	case int:
+		if v < 1 {
+			return 0, fmt.Errorf("must be >= 1, got %d", v)
+		}
+		return v, nil
+	case int64:
+		if v < 1 {
+			return 0, fmt.Errorf("must be >= 1, got %d", v)
+		}
+		return int(v), nil
+	case uint64:
+		if v < 1 || v > math.MaxInt {
+			return 0, fmt.Errorf("must be >= 1, got %d", v)
+		}
+		return int(v), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 1 || math.Trunc(v) != v {
+			return 0, fmt.Errorf("must be an integer >= 1, got %v", v)
+		}
+		return int(v), nil
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 1 || math.Trunc(f) != f {
+			return 0, fmt.Errorf("must be an integer >= 1, got %v", v)
+		}
+		return int(f), nil
+	default:
+		return 0, fmt.Errorf("must be an integer >= 1, got %T", raw)
+	}
+}
+
+func parsePositiveFloatConfig(raw any) (float64, error) {
+	var f float64
+	switch v := raw.(type) {
+	case int:
+		f = float64(v)
+	case int64:
+		f = float64(v)
+	case uint64:
+		f = float64(v)
+	case float64:
+		f = v
+	case float32:
+		f = float64(v)
+	default:
+		return 0, fmt.Errorf("must be a positive finite number, got %T", raw)
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0, fmt.Errorf("must be a positive finite number, got %v", f)
+	}
+	return f, nil
+}
+
+// EffectiveMaxConcurrent returns the configured per-model concurrency cap
+// (top-level max_concurrent takes precedence over engine_config.max_concurrent).
+// Returns 0 when unset (unlimited).
+func (m ModelSpec) EffectiveMaxConcurrent() int {
+	if m.MaxConcurrent != nil && *m.MaxConcurrent >= 1 {
+		return *m.MaxConcurrent
+	}
+	if m.EngineConfig != nil {
+		if raw, ok := m.EngineConfig["max_concurrent"]; ok && raw != nil {
+			if v, err := parsePositiveIntConfig(raw); err == nil {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+// EffectiveKVHeadroomGB returns the configured live available_gb guard required
+// before admitting concurrent (ActiveRequests >= 1) requests on this model.
+// Top-level kv_headroom_gb takes precedence over engine_config.kv_headroom_gb.
+// Returns 0 when unset (disabled).
+func (m ModelSpec) EffectiveKVHeadroomGB() float64 {
+	if m.KVHeadroomGB != nil && !math.IsNaN(*m.KVHeadroomGB) && !math.IsInf(*m.KVHeadroomGB, 0) && *m.KVHeadroomGB > 0 {
+		return *m.KVHeadroomGB
+	}
+	if m.EngineConfig != nil {
+		if raw, ok := m.EngineConfig["kv_headroom_gb"]; ok && raw != nil {
+			if v, err := parsePositiveFloatConfig(raw); err == nil {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
 func (m ModelSpec) CloneWithoutEngineConfig() map[string]any {
 	out := map[string]any{
 		"id":                    m.ID,
@@ -167,6 +274,12 @@ func (m ModelSpec) CloneWithoutEngineConfig() map[string]any {
 		"source":                m.Source,
 		"requires_external_ssd": m.RequiresExternalSSD(),
 		"tags":                  m.Tags,
+	}
+	if mc := m.EffectiveMaxConcurrent(); mc > 0 {
+		out["max_concurrent"] = mc
+	}
+	if kv := m.EffectiveKVHeadroomGB(); kv > 0 {
+		out["kv_headroom_gb"] = kv
 	}
 	return out
 }
@@ -194,11 +307,32 @@ func (c *ModelCatalog) Validate() error {
 		if !ValidTier(m.Tier) {
 			return fmt.Errorf("model %s: invalid tier %q", m.ID, m.Tier)
 		}
-		if math.IsNaN(m.EstRamGB) || math.IsInf(m.EstRamGB, 0) || m.EstRamGB <= 0 {
+		if math.IsNaN(m.EstRamGB) || math.IsInf(m.EstRamGB, 0) || m.EstRamGB < 0 {
+			return fmt.Errorf("model %s: est_ram_gb must be non-negative finite", m.ID)
+		}
+		if m.EstRamGB == 0 && !m.AllowsZeroLocalRAM() {
 			return fmt.Errorf("model %s: est_ram_gb must be positive finite", m.ID)
 		}
 		if math.IsNaN(m.IdleTTLSec) || math.IsInf(m.IdleTTLSec, 0) || m.IdleTTLSec < 0 {
 			return fmt.Errorf("model %s: idle_ttl_sec must be non-negative finite", m.ID)
+		}
+		if m.MaxConcurrent != nil && *m.MaxConcurrent < 1 {
+			return fmt.Errorf("model %s: max_concurrent must be >= 1", m.ID)
+		}
+		if raw, ok := m.EngineConfig["max_concurrent"]; ok && raw != nil {
+			if _, err := parsePositiveIntConfig(raw); err != nil {
+				return fmt.Errorf("model %s: engine_config.max_concurrent %v", m.ID, err)
+			}
+		}
+		if m.KVHeadroomGB != nil {
+			if math.IsNaN(*m.KVHeadroomGB) || math.IsInf(*m.KVHeadroomGB, 0) || *m.KVHeadroomGB <= 0 {
+				return fmt.Errorf("model %s: kv_headroom_gb must be positive finite", m.ID)
+			}
+		}
+		if raw, ok := m.EngineConfig["kv_headroom_gb"]; ok && raw != nil {
+			if _, err := parsePositiveFloatConfig(raw); err != nil {
+				return fmt.Errorf("model %s: engine_config.kv_headroom_gb %v", m.ID, err)
+			}
 		}
 		if _, dup := seenIDs[m.ID]; dup {
 			return errors.New("Model IDs must be unique")

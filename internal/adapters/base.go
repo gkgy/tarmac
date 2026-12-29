@@ -352,6 +352,95 @@ type ChatServer struct {
 	UserDir string
 }
 
+var mdnsLocalHostRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.local$`)
+
+// IsLoopbackHost reports whether host is a local loopback address or localhost.
+func IsLoopbackHost(host string) bool {
+	low := strings.ToLower(strings.TrimSpace(host))
+	if low == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(low)
+	return ip != nil && ip.IsLoopback()
+}
+
+// AllowedLocalOrLANHost validates that host is loopback, RFC1918 private IPv4,
+// link-local 169.254.0.0/16, or a strict *.local mDNS hostname (blocks public IPs/domains).
+func AllowedLocalOrLANHost(host string) bool {
+	if host == "" || host != strings.TrimSpace(host) {
+		return false
+	}
+	low := strings.ToLower(host)
+	if low == "localhost" || mdnsLocalHostRe.MatchString(low) {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
+		(ip4[0] == 192 && ip4[1] == 168) || (ip4[0] == 169 && ip4[1] == 254)
+}
+
+func isASCIIPortDigits(p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// LANOrLoopbackOrigin validates a local or RFC1918 LAN origin URL (SSRF protection).
+func LANOrLoopbackOrigin(rawURL string, model models.ModelSpec) (string, error) {
+	if rawURL == "" || rawURL != strings.TrimSpace(rawURL) {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url must be a loopback or RFC1918 LAN origin", model.ID)}
+	}
+	raw := rawURL
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 32 || raw[i] == 127 {
+			return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url must be a loopback or RFC1918 LAN origin", model.ID)}
+		}
+	}
+	if strings.ContainsAny(raw, "@?#") {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url must not contain userinfo, query, or fragment", model.ID)}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url must be a loopback or RFC1918 LAN origin", model.ID)}
+	}
+	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url has an invalid host or empty port", model.ID)}
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url must not contain a path", model.ID)}
+	}
+	host := u.Hostname()
+	if !AllowedLocalOrLANHost(host) {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url host %q is not loopback or RFC1918 LAN", model.ID, host)}
+	}
+	if p := u.Port(); p != "" {
+		if !isASCIIPortDigits(p) {
+			return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url port %q is invalid", model.ID, p)}
+		}
+		pv, err := strconv.Atoi(p)
+		if err != nil || pv < 1 || pv > 65535 {
+			return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: base_url port must be in 1..65535", model.ID)}
+		}
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
 func LoopbackOrigin(rawURL string, model models.ModelSpec) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
@@ -570,7 +659,7 @@ func (a *ManagedHTTPBase) ActiveHTTPPort(model models.ModelSpec) *int {
 		}
 	}
 	u, err := url.Parse(srv.URL)
-	if err != nil {
+	if err != nil || !IsLoopbackHost(u.Hostname()) {
 		return nil
 	}
 	port := 80

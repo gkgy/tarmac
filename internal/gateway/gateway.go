@@ -2954,7 +2954,9 @@ func (s *Server) handleOnboardPolicy(w http.ResponseWriter, r *http.Request) {
 					modelsCopy[i].Tier = models.TierMicro
 					modelsCopy[i].IdleTTLSec = 0
 				} else {
-					if modelsCopy[i].EstRamGB > memCfg.SoftBudgetGB {
+					if modelsCopy[i].EstRamGB == 0 && modelsCopy[i].IsRemoteLlamaCpp() {
+						modelsCopy[i].Tier = models.TierCooperative
+					} else if modelsCopy[i].EstRamGB > memCfg.SoftBudgetGB {
 						modelsCopy[i].Tier = models.TierExclusive
 					} else {
 						modelsCopy[i].Tier = models.TierWarm

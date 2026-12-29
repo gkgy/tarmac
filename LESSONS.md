@@ -66,7 +66,7 @@
 - **Why**: Sprint 6 引入 `tarmac connect pi` 时，代码在缺失 `context_size` 时静默回退到 `contextWindow=4096` / `maxTokens=1024`，而真实 `config/models.yaml` 中 5 个聊天模型全部未填 `context_size`，导致实际写入 Pi 的 5 个模型全部按 4K 上下文截断提示词；2026-12-11 再次因 `_pi_entries` 误读缩水的 `working_context` / `request_defaults.max_tokens` 且漏标 `reasoning`，导致 128K/200K Splash 模型在 `~/.pi/agent/models.json` 被压成 64K/48K/32K 与 4K/2K 输出上限，触发 84.6K 上下文误判超窗与 `1 token` 截断。
 - **Evidence**:
   - `2026-11-25`: commit `7952a25` 在 `src/tarmac/registry/connect.py` 写入 `4096`/`1024` 兜底值且未补 `config/models.yaml` 的 `context_size`；26 分钟后 commit `4cdfe84` 返工补齐 5 个模型的 `32768`/`131072` 配置并将兜底值提升至 `32768`/`8192`。
-  - `2026-12-11`: 现网 `~/.pi/agent/models.json` 出现 `splash-qwen4-35b-a3b-q6k`（65536 vs 131072）、`splash-qwen3.8-27b-q8`（49152 vs 131072）、`qwen-flash-next-splash`（32768 vs 204800）缩水与 `reasoning` 缺失，已统一至 `parameters.client_model_capabilities` 并固化后置一致性校验与 `tarmac doctor` 漂移检测。
+  - `2026-12-11`: 现网 `~/.pi/agent/models.json` 出现 `splash-example-35b-q6k`（65536 vs 131072）、`splash-qwen3.8-27b-q8`（49152 vs 131072）、`qwen-flash-next-splash`（32768 vs 204800）缩水与 `reasoning` 缺失，已统一至 `parameters.client_model_capabilities` 并固化后置一致性校验与 `tarmac doctor` 漂移检测。
 
 ### [L-007] Bug 修复的 Red Check 必须在未修复代码上实跑自动化复现测试并记录精确测试名与失败摘要
 - **Seen**: 1× (2026-11-25)

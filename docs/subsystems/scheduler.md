@@ -49,3 +49,9 @@ SQLite 在原子领取作业时登记领取者 PID 与启动时间。初始化�
 ## 0.7.0 本地收录与 Agent
 
 0.7.0 在新配置中根据 hw.memsize 计算 62% 软上限和 77% 硬上限；已有预算继续生效。扫描时按 3 GiB 划分已发现在线服务的轻量常驻层。准入计入协同服务的已测进程树内存，并保留 pinned_coop。background 请求复用后台准入和前台到达时的取消机制。
+
+## 并发准入、排空无阻塞与卸载后 Wired 页回落（v1.0.1）
+
+- **卸载后 Wired 页异步回收宽限**：当本次准入实际驱逐了旧槽位或释放了协同权重、且实时采样未达 `critical` 压力和 `swap_hard_limit_gb`、仅因 `wired_gb + incremental > total_gb * 0.92` 超限时，调度器进入有界短轮询等待（默认最长 `2500ms`、每 `200ms` 重采样一次，严格响应 `ctx.Done()`；支持注入 `WiredSettleTimeout`/`WiredSettleInterval`），避免 macOS Metal 异步回收 wired 页导致的假 `503 MemoryBudgetError`。
+- **消除 `SlotDraining` 期间 `transitionMu` 队头阻塞**：就绪槽位快路径在获取 `transitionMu` 前先检查 `stateMu`（含远程/协同健康检查与并发护栏），不冲突的 `SlotReady` 槽位零阻塞放行；目标槽位处于 `SlotDraining` 时直接快返 `ModelBusyError`（`HTTP 409` + `Retry-After: 5`）。`evictSlotLocked` 等待 `<-drainCh` 期间释放 `transitionMu`（保持 `transitionActive > 0`），并发驱逐同一槽位快返 `409 Retry-After: 5`，排空超时恢复 `SlotReady` 并精确返回 `DrainTimeoutError`（`HTTP 409` + `Retry-After: 15`）。
+- **同模型快路径并发与 KV 余量护栏**：模型配置可选 `max_concurrent`（`>= 1`）与 `kv_headroom_gb`（`> 0`，同时兼容 `engine_config` 回退读取，顶层优先）。同模型并发数达到 `max_concurrent` 时快返 `409 ModelBusyError` + `Retry-After: 5`；当 `ActiveRequests >= 1` 且配置了 `kv_headroom_gb` 时采样实时内存，若压力 `critical` 返回 `503 MemoryBudgetError`，若 `available_gb < kv_headroom_gb` 返回 `409 ModelBusyError` + `Retry-After: 5`。

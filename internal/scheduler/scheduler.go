@@ -12,7 +12,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -78,13 +77,15 @@ type PrefillOutcome struct {
 }
 
 type Scheduler struct {
-	Config      config.MemoryConfig
-	Models      map[string]models.ModelSpec
-	Adapters    *adapters.Registry
-	VolumeGuard *memory.VolumeGuard
-	MemoryProbe func() models.MemorySnapshot
-	Store       *store.Store
-	Activity    *activity.ActivityBoard
+	Config              config.MemoryConfig
+	Models              map[string]models.ModelSpec
+	Adapters            *adapters.Registry
+	VolumeGuard         *memory.VolumeGuard
+	MemoryProbe         func() models.MemorySnapshot
+	Store               *store.Store
+	Activity            *activity.ActivityBoard
+	WiredSettleTimeout  time.Duration
+	WiredSettleInterval time.Duration
 
 	transitionMu       sync.Mutex
 	transitionActive   atomic.Int32
@@ -143,6 +144,27 @@ func New(cfg config.MemoryConfig, catalog *models.ModelCatalog, reg *adapters.Re
 	}
 }
 
+const (
+	defaultWiredSettleTimeout  = 2500 * time.Millisecond
+	defaultWiredSettleInterval = 200 * time.Millisecond
+)
+
+var errDrainTimeout = errors.New("drain timeout")
+
+func (s *Scheduler) wiredSettleTimeout() time.Duration {
+	if s.WiredSettleTimeout > 0 {
+		return s.WiredSettleTimeout
+	}
+	return defaultWiredSettleTimeout
+}
+
+func (s *Scheduler) wiredSettleInterval() time.Duration {
+	if s.WiredSettleInterval > 0 {
+		return s.WiredSettleInterval
+	}
+	return defaultWiredSettleInterval
+}
+
 func (s *Scheduler) lockTransition() {
 	s.transitionMu.Lock()
 	s.transitionActive.Add(1)
@@ -151,6 +173,26 @@ func (s *Scheduler) lockTransition() {
 func (s *Scheduler) unlockTransition() {
 	s.transitionActive.Add(-1)
 	s.transitionMu.Unlock()
+}
+
+// waitDrainUnlocked temporarily releases transitionMu while waiting for an active
+// slot to drain, and unconditionally re-acquires transitionMu before returning.
+// Caller must hold transitionMu via lockTransition; transitionActive remains > 0
+// so background/prefill admission still sees an active transition.
+func (s *Scheduler) waitDrainUnlocked(ctx context.Context, drainCh <-chan struct{}, timeout time.Duration) error {
+	s.transitionMu.Unlock()
+	defer s.transitionMu.Lock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-drainCh:
+		return nil
+	case <-timer.C:
+		return errDrainTimeout
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func cleanLogToken(v string) string {
@@ -442,6 +484,236 @@ func (s *Scheduler) readyLeaseLocked(ctx context.Context, modelID string) *model
 	return &models.LeaseHandle{ID: id, ModelID: modelID, Source: activity.RequestSource(ctx)}
 }
 
+func (s *Scheduler) checkMaxConcurrentLocked(model models.ModelSpec, slot *loadedSlot) error {
+	if mc := model.EffectiveMaxConcurrent(); mc > 0 && slot.ActiveRequests >= mc {
+		return &models.ModelBusyError{
+			Msg: fmt.Sprintf("%s reached max_concurrent limit (%d active)", model.ID, slot.ActiveRequests),
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) checkKVHeadroom(model models.ModelSpec) error {
+	headroom := model.EffectiveKVHeadroomGB()
+	if headroom <= 0 {
+		return nil
+	}
+	snap := s.MemoryProbe()
+	if snap.PressureLevel == "critical" {
+		return models.NewMemoryBudgetError(fmt.Sprintf(
+			"%s concurrent admission rejected: live memory pressure is critical (available=%.1f GiB, kv_headroom_gb=%.1f GiB)",
+			model.ID, snap.AvailableGB, headroom,
+		))
+	}
+	if snap.AvailableGB < headroom {
+		return &models.ModelBusyError{
+			Msg: fmt.Sprintf("%s deferred: available memory %.1f GiB is below kv_headroom_gb %.1f GiB", model.ID, snap.AvailableGB, headroom),
+		}
+	}
+	return nil
+}
+
+// tryAcquireReady attempts to grant a lease (or fast-reject a draining/over-cap slot)
+// without acquiring transitionMu. Returns (lease, handled, err).
+// When handled is false, caller must proceed to the transitionMu slow path.
+func (s *Scheduler) tryAcquireReady(ctx context.Context, model models.ModelSpec, background, zeroLocalRAM bool) (*models.LeaseHandle, bool, error) {
+	s.stateMu.Lock()
+	curModel, ok := s.Models[model.ID]
+	if !ok || curModel.Engine != model.Engine {
+		s.stateMu.Unlock()
+		return nil, true, &models.ModelBusyError{Msg: "Catalog changed during admission; retry"}
+	}
+	if s.maintenanceEngines[model.Engine] {
+		s.stateMu.Unlock()
+		return nil, true, &models.ModelBusyError{Msg: fmt.Sprintf("Engine maintenance in progress: %s", model.Engine)}
+	}
+	slot := s.slots[model.ID]
+	if slot == nil {
+		s.stateMu.Unlock()
+		return nil, false, nil
+	}
+	if slot.State == models.SlotDraining {
+		s.stateMu.Unlock()
+		return nil, true, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", model.ID)}
+	}
+	if slot.State != models.SlotReady || s.readmit[model.ID] {
+		s.stateMu.Unlock()
+		return nil, false, nil
+	}
+	if !background && !zeroLocalRAM {
+		for _, other := range s.slots {
+			if other.BackgroundOwned && other.Model.ID != model.ID {
+				s.stateMu.Unlock()
+				return nil, false, nil
+			}
+		}
+	}
+	if err := s.checkMaxConcurrentLocked(curModel, slot); err != nil {
+		s.stateMu.Unlock()
+		return nil, true, err
+	}
+	needRemoteHealth := curModel.IsRemoteLlamaCpp() || curModel.Tier == models.TierCooperative
+	needKVCheck := curModel.EffectiveKVHeadroomGB() > 0 && slot.ActiveRequests >= 1
+	if !needRemoteHealth && !needKVCheck {
+		lease := s.readyLeaseLocked(ctx, model.ID)
+		s.stateMu.Unlock()
+		if lease != nil {
+			return lease, true, nil
+		}
+		return nil, false, nil
+	}
+	s.stateMu.Unlock()
+
+	if needRemoteHealth {
+		ad, adErr := s.Adapters.Get(curModel.Engine)
+		if adErr != nil {
+			return nil, false, nil
+		}
+		hCtx, hCancel := context.WithTimeout(ctx, 2*time.Second)
+		alive := ad.Health(hCtx, curModel)
+		hCancel()
+		if !alive {
+			return nil, false, nil
+		}
+	}
+	if needKVCheck {
+		if err := s.checkKVHeadroom(curModel); err != nil {
+			return nil, true, err
+		}
+	}
+
+	s.stateMu.Lock()
+	curModel, ok = s.Models[model.ID]
+	if !ok || curModel.Engine != model.Engine {
+		s.stateMu.Unlock()
+		return nil, true, &models.ModelBusyError{Msg: "Catalog changed during admission; retry"}
+	}
+	if s.maintenanceEngines[model.Engine] {
+		s.stateMu.Unlock()
+		return nil, true, &models.ModelBusyError{Msg: fmt.Sprintf("Engine maintenance in progress: %s", model.Engine)}
+	}
+	slot = s.slots[model.ID]
+	if slot == nil {
+		s.stateMu.Unlock()
+		return nil, false, nil
+	}
+	if slot.State == models.SlotDraining {
+		s.stateMu.Unlock()
+		return nil, true, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", model.ID)}
+	}
+	if slot.State != models.SlotReady || s.readmit[model.ID] {
+		s.stateMu.Unlock()
+		return nil, false, nil
+	}
+	if !background && !zeroLocalRAM {
+		for _, other := range s.slots {
+			if other.BackgroundOwned && other.Model.ID != model.ID {
+				s.stateMu.Unlock()
+				return nil, false, nil
+			}
+		}
+	}
+	if err := s.checkMaxConcurrentLocked(curModel, slot); err != nil {
+		s.stateMu.Unlock()
+		return nil, true, err
+	}
+	if !needKVCheck && curModel.EffectiveKVHeadroomGB() > 0 && slot.ActiveRequests >= 1 {
+		s.stateMu.Unlock()
+		if err := s.checkKVHeadroom(curModel); err != nil {
+			return nil, true, err
+		}
+		s.stateMu.Lock()
+		curModel, ok = s.Models[model.ID]
+		if !ok || curModel.Engine != model.Engine {
+			s.stateMu.Unlock()
+			return nil, true, &models.ModelBusyError{Msg: "Catalog changed during admission; retry"}
+		}
+		if s.maintenanceEngines[model.Engine] {
+			s.stateMu.Unlock()
+			return nil, true, &models.ModelBusyError{Msg: fmt.Sprintf("Engine maintenance in progress: %s", model.Engine)}
+		}
+		slot = s.slots[model.ID]
+		if slot == nil {
+			s.stateMu.Unlock()
+			return nil, false, nil
+		}
+		if slot.State == models.SlotDraining {
+			s.stateMu.Unlock()
+			return nil, true, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", model.ID)}
+		}
+		if slot.State != models.SlotReady || s.readmit[model.ID] {
+			s.stateMu.Unlock()
+			return nil, false, nil
+		}
+		if err := s.checkMaxConcurrentLocked(curModel, slot); err != nil {
+			s.stateMu.Unlock()
+			return nil, true, err
+		}
+	}
+	lease := s.readyLeaseLocked(ctx, model.ID)
+	s.stateMu.Unlock()
+	if lease != nil {
+		return lease, true, nil
+	}
+	return nil, false, nil
+}
+
+// tryAdmitReadyInTransition enforces max_concurrent and kv_headroom_gb guards
+// when reusing an already-ready slot while transitionMu is held.
+func (s *Scheduler) tryAdmitReadyInTransition(ctx context.Context, model models.ModelSpec) (*models.LeaseHandle, error) {
+	s.stateMu.Lock()
+	curModel, ok := s.Models[model.ID]
+	if !ok {
+		curModel = model
+	}
+	slot, exists := s.slots[model.ID]
+	if !exists || slot.State != models.SlotReady || s.readmit[model.ID] {
+		if exists && slot.State == models.SlotDraining {
+			s.stateMu.Unlock()
+			return nil, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", model.ID)}
+		}
+		s.stateMu.Unlock()
+		return nil, nil
+	}
+	if err := s.checkMaxConcurrentLocked(curModel, slot); err != nil {
+		s.stateMu.Unlock()
+		return nil, err
+	}
+	needKVCheck := curModel.EffectiveKVHeadroomGB() > 0 && slot.ActiveRequests >= 1
+	if !needKVCheck {
+		lease := s.readyLeaseLocked(ctx, model.ID)
+		s.stateMu.Unlock()
+		return lease, nil
+	}
+	s.stateMu.Unlock()
+
+	if err := s.checkKVHeadroom(curModel); err != nil {
+		return nil, err
+	}
+
+	s.stateMu.Lock()
+	curModel, ok = s.Models[model.ID]
+	if !ok {
+		curModel = model
+	}
+	slot, exists = s.slots[model.ID]
+	if !exists || slot.State != models.SlotReady || s.readmit[model.ID] {
+		if exists && slot.State == models.SlotDraining {
+			s.stateMu.Unlock()
+			return nil, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", model.ID)}
+		}
+		s.stateMu.Unlock()
+		return nil, nil
+	}
+	if err := s.checkMaxConcurrentLocked(curModel, slot); err != nil {
+		s.stateMu.Unlock()
+		return nil, err
+	}
+	lease := s.readyLeaseLocked(ctx, model.ID)
+	s.stateMu.Unlock()
+	return lease, nil
+}
+
 func (s *Scheduler) requireVolume(model models.ModelSpec) error {
 	if !model.RequiresExternalSSD() {
 		return nil
@@ -466,22 +738,40 @@ func (s *Scheduler) planEvictionsLocked(model models.ModelSpec, allocation float
 		limit = cfg.MicroBudgetGB
 	case models.TierWarm:
 		limit = cfg.SoftBudgetGB
+	case models.TierCooperative:
+		limit = cfg.HardBudgetGB
 	default:
 		limit = cfg.HardBudgetGB
 	}
-	if math.IsNaN(allocation) || math.IsInf(allocation, 0) || allocation <= 0 || allocation > limit {
+	if math.IsNaN(allocation) || math.IsInf(allocation, 0) || allocation < 0 || allocation > limit {
 		return nil, models.NewMemoryBudgetError(fmt.Sprintf("Allocation for %s exceeds its %g GiB tier limit", model.ID, limit))
 	}
-	tierRank := map[models.ResidencyTier]int{models.TierExclusive: 0, models.TierWarm: 1, models.TierMicro: 2}
+	if allocation == 0 {
+		if !model.AllowsZeroLocalRAM() {
+			return nil, models.NewMemoryBudgetError(fmt.Sprintf("Allocation for %s must be positive", model.ID))
+		}
+		// Remote / cooperative zero-local-RAM slot never consumes local memory and never evicts local models.
+		return nil, nil
+	}
+	tierRank := map[models.ResidencyTier]int{
+		models.TierExclusive:   0,
+		models.TierWarm:        1,
+		models.TierCooperative: 2,
+		models.TierMicro:       3,
+	}
 	slots := make([]*loadedSlot, 0, len(s.slots))
 	microSum := 0.0
 	total := allocation
 	for _, slot := range s.slots {
-		slots = append(slots, slot)
 		total += slot.AllocatedGB
 		if slot.Model.Tier == models.TierMicro {
 			microSum += slot.AllocatedGB
 		}
+		// Never evict a zero-local-RAM cooperative slot for local memory pressure.
+		if slot.Model.Tier == models.TierCooperative && slot.AllocatedGB <= 0 {
+			continue
+		}
+		slots = append(slots, slot)
 	}
 	sort.Slice(slots, func(i, j int) bool {
 		ri, rj := tierRank[slots[i].Model.Tier], tierRank[slots[j].Model.Tier]
@@ -501,7 +791,13 @@ func (s *Scheduler) planEvictionsLocked(model models.ModelSpec, allocation float
 		if slot.Model.Tier == models.TierMicro {
 			break
 		}
+		if slot.AllocatedGB <= 0 {
+			continue
+		}
 		if model.Tier == models.TierWarm && total <= cfg.SoftBudgetGB {
+			break
+		}
+		if model.Tier == models.TierCooperative && total <= cfg.HardBudgetGB {
 			break
 		}
 		victims = append(victims, slot)
@@ -536,7 +832,8 @@ func (s *Scheduler) Acquire(ctx context.Context, modelID string) (models.LeaseHa
 		}
 	}
 	bg := isBackgroundTask(ctx)
-	if !bg {
+	zeroLocalRAM := model.EstRamGB == 0 && model.AllowsZeroLocalRAM()
+	if !bg && !zeroLocalRAM {
 		done := s.EnterForegroundWithSource(modelID, "admission", activity.RequestSource(ctx))
 		defer done()
 	}
@@ -594,6 +891,14 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 		return models.LeaseHandle{}, err
 	}
 
+	zeroLocalRAM := model.EstRamGB == 0 && model.AllowsZeroLocalRAM()
+	if lease, handled, err := s.tryAcquireReady(ctx, model, background, zeroLocalRAM); handled {
+		if err != nil {
+			return models.LeaseHandle{}, err
+		}
+		return *lease, nil
+	}
+
 	s.lockTransition()
 	defer s.unlockTransition()
 
@@ -607,35 +912,78 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 		s.stateMu.Unlock()
 		return models.LeaseHandle{}, &models.ModelBusyError{Msg: fmt.Sprintf("Engine maintenance in progress: %s", model.Engine)}
 	}
+	model = curModel
 	s.stateMu.Unlock()
 
 	if err := s.requireVolume(model); err != nil {
 		return models.LeaseHandle{}, err
 	}
-	reason := "interactive_request"
-	if background {
-		reason = "background_request"
+	zeroLocalRAM = model.EstRamGB == 0 && model.AllowsZeroLocalRAM()
+	if !zeroLocalRAM {
+		reason := "interactive_request"
+		if background {
+			reason = "background_request"
+		}
+		s.CancelAllPrefills(reason)
 	}
-	s.CancelAllPrefills(reason)
+
+	didEvict := false
 
 	s.stateMu.Lock()
 	var handoffs []*loadedSlot
-	if !background {
+	if !background && !zeroLocalRAM {
 		for _, slot := range s.slots {
 			if slot.BackgroundOwned && slot.Model.ID != model.ID {
 				handoffs = append(handoffs, slot)
 			}
 		}
 	}
-	if len(handoffs) == 0 {
-		if lease := s.readyLeaseLocked(ctx, model.ID); lease != nil {
-			s.stateMu.Unlock()
+	needReadmit := s.readmit[model.ID]
+	existingSlot := s.slots[model.ID]
+	if existingSlot != nil && existingSlot.State == models.SlotDraining {
+		s.stateMu.Unlock()
+		return models.LeaseHandle{}, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", model.ID)}
+	}
+	checkRemoteHealth := existingSlot != nil && existingSlot.State == models.SlotReady && !needReadmit &&
+		(model.IsRemoteLlamaCpp() || model.Tier == models.TierCooperative)
+	s.stateMu.Unlock()
+
+	if len(handoffs) == 0 && !checkRemoteHealth {
+		lease, err := s.tryAdmitReadyInTransition(ctx, model)
+		if err != nil {
+			return models.LeaseHandle{}, err
+		}
+		if lease != nil {
 			return *lease, nil
 		}
 	}
-	needReadmit := s.readmit[model.ID]
-	existingSlot := s.slots[model.ID]
-	s.stateMu.Unlock()
+
+	if checkRemoteHealth {
+		if ad, adErr := s.Adapters.Get(model.Engine); adErr == nil {
+			hCtx, hCancel := context.WithTimeout(ctx, 2*time.Second)
+			alive := ad.Health(hCtx, model)
+			hCancel()
+			if alive {
+				if len(handoffs) == 0 {
+					lease, err := s.tryAdmitReadyInTransition(ctx, model)
+					if err != nil {
+						return models.LeaseHandle{}, err
+					}
+					if lease != nil {
+						return *lease, nil
+					}
+				}
+			} else {
+				// Remote endpoint went offline / slept; evict stale slot so Start() wakes & restarts it.
+				if err := s.evictSlotLocked(ctx, existingSlot); err != nil {
+					return models.LeaseHandle{}, err
+				}
+				didEvict = true
+				existingSlot = nil
+				logPriorityEvent("release", "model", model.ID, "previous", model.ID, "reason", "unhealthy_slot_reheal")
+			}
+		}
+	}
 
 	if needReadmit && existingSlot != nil {
 		if background && !existingSlot.BackgroundOwned {
@@ -644,6 +992,7 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 		if err := s.evictSlotLocked(ctx, existingSlot); err != nil {
 			return models.LeaseHandle{}, err
 		}
+		didEvict = true
 		if s.Store != nil {
 			s.Store.RecordAction(model, model, "readmit_after_507")
 		}
@@ -659,7 +1008,7 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 	allocation := adapter.GetMemoryGB(model)
 	target := memory.ModelAttachment(model)
 	var services []models.ExternalServiceStatus
-	if model.Tier != models.TierMicro || target != nil {
+	if (model.Tier != models.TierMicro && allocation > 0) || target != nil {
 		services = s.ExternalServices(target != nil)
 	}
 	incremental := allocation
@@ -711,14 +1060,17 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 		if err := s.evictSlotLocked(ctx, slot); err != nil {
 			return models.LeaseHandle{}, err
 		}
+		didEvict = true
 		logPriorityEvent("release", "model", model.ID, "previous", slot.Model.ID, "reason", "background_handoff")
 	}
 
-	s.stateMu.Lock()
-	if lease := s.readyLeaseLocked(ctx, model.ID); lease != nil {
-		s.stateMu.Unlock()
+	if lease, err := s.tryAdmitReadyInTransition(ctx, model); err != nil {
+		return models.LeaseHandle{}, err
+	} else if lease != nil {
 		return *lease, nil
 	}
+
+	s.stateMu.Lock()
 	victims, budgetErr := s.planEvictionsLocked(model, allocation)
 	if budgetErr != nil {
 		s.stateMu.Unlock()
@@ -730,6 +1082,12 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 			mb.AddBlockers(services, s.UnmanagedProcesses())
 		}
 		return models.LeaseHandle{}, budgetErr
+	}
+	for _, v := range victims {
+		if v.State == models.SlotDraining || v.State == models.SlotUnloading {
+			s.stateMu.Unlock()
+			return models.LeaseHandle{}, &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", v.Model.ID)}
+		}
 	}
 	victimSet := map[*loadedSlot]bool{}
 	for _, v := range victims {
@@ -752,7 +1110,7 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 		}
 	}
 	memCfg = s.MemoryConfig()
-	if occupied > 0 && remaining+allocation+occupied > memCfg.HardBudgetGB {
+	if allocation > 0 && occupied > 0 && remaining+allocation+occupied > memCfg.HardBudgetGB {
 		mb := models.NewMemoryBudgetError(fmt.Sprintf("Cooperative sessions reserve %.1f GiB", occupied))
 		mb.AddBlockers(services, s.UnmanagedProcesses())
 		return models.LeaseHandle{}, mb
@@ -768,21 +1126,84 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 		if err := s.evictSlotLocked(ctx, v); err != nil {
 			return models.LeaseHandle{}, err
 		}
+		didEvict = true
 		logPriorityEvent("release", "model", model.ID, "previous", v.Model.ID, "reason", "budget_eviction")
 	}
 
+	if didEvict {
+		// Re-check invariants after evictions (transitionMu may have been released during drain).
+		s.stateMu.Lock()
+		if _, ok := s.Models[model.ID]; !ok || s.maintenanceEngines[model.Engine] {
+			s.stateMu.Unlock()
+			return models.LeaseHandle{}, &models.ModelBusyError{Msg: fmt.Sprintf("Model or engine state changed during eviction: %s", model.ID)}
+		}
+		extraVictims, reErr := s.planEvictionsLocked(model, allocation)
+		s.stateMu.Unlock()
+		if reErr != nil {
+			var mb *models.MemoryBudgetError
+			if errors.As(reErr, &mb) {
+				mb.AddBlockers(services, s.UnmanagedProcesses())
+			}
+			return models.LeaseHandle{}, reErr
+		}
+		if len(extraVictims) > 0 {
+			return models.LeaseHandle{}, &models.ModelBusyError{Msg: fmt.Sprintf("Memory residency changed while draining for %s; retry shortly", model.ID)}
+		}
+	}
+
 	if model.Tier != models.TierMicro && incremental > 0 {
-		if err := s.coordinateIdleWeightsLocked(model, allocation, background); err != nil {
+		releasedIdle, err := s.coordinateIdleWeightsLocked(model, allocation, background)
+		if err != nil {
 			return models.LeaseHandle{}, err
 		}
-		if err := s.applyMemoryHistoryLocked(ctx, model, incremental, background); err != nil {
+		if releasedIdle {
+			didEvict = true
+		}
+		evictedHist, err := s.applyMemoryHistoryLocked(ctx, model, incremental, background)
+		if err != nil {
 			return models.LeaseHandle{}, err
+		}
+		if evictedHist {
+			didEvict = true
 		}
 	}
 	memCfg = s.MemoryConfig()
-	if memCfg.EnforceLivePressure && model.Tier != models.TierMicro {
+	if memCfg.EnforceLivePressure && model.Tier != models.TierMicro && allocation > 0 {
 		snap := s.MemoryProbe()
 		wiredLimit := snap.TotalGB * 0.92
+		if didEvict &&
+			snap.PressureLevel != "critical" &&
+			snap.SwapUsedGB < memCfg.SwapHardLimitGB &&
+			snap.WiredGB+incremental > wiredLimit {
+			timeout := s.wiredSettleTimeout()
+			interval := s.wiredSettleInterval()
+			deadline := time.Now().Add(timeout)
+			for snap.PressureLevel != "critical" &&
+				snap.SwapUsedGB < memCfg.SwapHardLimitGB &&
+				snap.WiredGB+incremental > wiredLimit {
+				if err := ctx.Err(); err != nil {
+					return models.LeaseHandle{}, err
+				}
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					break
+				}
+				wait := interval
+				if rem < wait {
+					wait = rem
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return models.LeaseHandle{}, ctx.Err()
+				case <-timer.C:
+				}
+				memCfg = s.MemoryConfig()
+				snap = s.MemoryProbe()
+				wiredLimit = snap.TotalGB * 0.92
+			}
+		}
 		if snap.PressureLevel == "critical" || snap.WiredGB+incremental > wiredLimit || snap.SwapUsedGB >= memCfg.SwapHardLimitGB {
 			mb := models.NewMemoryBudgetError(fmt.Sprintf(
 				"%s requires %.1f additional GiB; pressure=%s, wired=%.1f GiB (limit %.1f), swap=%.1f GiB (limit %.1f)",
@@ -827,7 +1248,7 @@ func (s *Scheduler) acquireInternal(ctx context.Context, model models.ModelSpec,
 	return *lease, nil
 }
 
-func (s *Scheduler) coordinateIdleWeightsLocked(model models.ModelSpec, allocation float64, background bool) error {
+func (s *Scheduler) coordinateIdleWeightsLocked(model models.ModelSpec, allocation float64, background bool) (bool, error) {
 	s.stateMu.Lock()
 	remaining := 0.0
 	for _, sl := range s.slots {
@@ -847,6 +1268,7 @@ func (s *Scheduler) coordinateIdleWeightsLocked(model models.ModelSpec, allocati
 	}
 	s.stateMu.Unlock()
 
+	releasedAny := false
 	softBudgetGB := s.MemoryConfig().SoftBudgetGB
 	modelAtt := memory.ModelAttachment(model)
 	for _, other := range others {
@@ -872,7 +1294,7 @@ func (s *Scheduler) coordinateIdleWeightsLocked(model models.ModelSpec, allocati
 			continue
 		}
 		if background {
-			return &models.ModelBusyError{Msg: "Background inference deferred: external_resident"}
+			return releasedAny, &models.ModelBusyError{Msg: "Background inference deferred: external_resident"}
 		}
 		foundModel := false
 		for _, lm := range svc.LoadedModels {
@@ -882,7 +1304,7 @@ func (s *Scheduler) coordinateIdleWeightsLocked(model models.ModelSpec, allocati
 			}
 		}
 		if svc.Residency != "loaded" || !foundModel || svc.PID == nil {
-			return models.NewMemoryBudgetError(fmt.Sprintf("Cannot confirm weight residency of %s on port %d", other.ID, target.Port))
+			return releasedAny, models.NewMemoryBudgetError(fmt.Sprintf("Cannot confirm weight residency of %s on port %d", other.ID, target.Port))
 		}
 		_, keys := memory.ProbeTargets(allModels)
 		actions := memory.ReclaimServices([]models.ExternalServiceStatus{*svc}, keys, false)
@@ -891,47 +1313,50 @@ func (s *Scheduler) coordinateIdleWeightsLocked(model models.ModelSpec, allocati
 		s.probeMu.Unlock()
 		for _, a := range actions {
 			if code, ok := a["http_status"].(int); ok && (code == 409 || code == 503) {
-				return &models.ModelBusyError{Msg: fmt.Sprintf("%s is busy releasing weights for %s", other.ID, model.ID)}
+				return releasedAny, &models.ModelBusyError{Msg: fmt.Sprintf("%s is busy releasing weights for %s", other.ID, model.ID)}
 			}
 		}
 		if len(actions) == 0 || actions[0]["status"] != "requested" {
-			return models.NewMemoryBudgetError(fmt.Sprintf("Could not confirm weight release for %s", other.ID))
+			return releasedAny, models.NewMemoryBudgetError(fmt.Sprintf("Could not confirm weight release for %s", other.ID))
 		}
+		releasedAny = true
 		if s.Store != nil {
 			s.Store.RecordAction(model, other, "release_idle_weights")
 		}
 		logPriorityEvent("release", "model", model.ID, "previous", other.ID, "reason", "release_idle_weights")
 	}
-	return nil
+	return releasedAny, nil
 }
 
-func (s *Scheduler) applyMemoryHistoryLocked(ctx context.Context, model models.ModelSpec, incremental float64, background bool) error {
+func (s *Scheduler) applyMemoryHistoryLocked(ctx context.Context, model models.ModelSpec, incremental float64, background bool) (bool, error) {
 	if s.Store == nil || !s.Store.HadMemoryFailure(model.ID) {
-		return nil
+		return false, nil
 	}
 	s.stateMu.Lock()
 	var idle []*loadedSlot
 	for _, sl := range s.slots {
-		if sl.Model.Tier != models.TierMicro && s.slotIsIdleOrPrefillOnlyLocked(sl) {
+		if sl.State == models.SlotReady && sl.Model.Tier != models.TierMicro && sl.AllocatedGB > 0 && s.slotIsIdleOrPrefillOnlyLocked(sl) {
 			idle = append(idle, sl)
 		}
 	}
 	s.stateMu.Unlock()
 	sort.Slice(idle, func(i, j int) bool { return idle[i].LastUsedAt < idle[j].LastUsedAt })
+	evictedAny := false
 	for _, sl := range idle {
 		mem := s.MemoryProbe()
 		if mem.AvailableGB >= incremental {
-			return nil
+			return evictedAny, nil
 		}
 		if background && !sl.BackgroundOwned {
-			return &models.ModelBusyError{Msg: "Background inference deferred: foreground_resident"}
+			return evictedAny, &models.ModelBusyError{Msg: "Background inference deferred: foreground_resident"}
 		}
 		if err := s.evictSlotLocked(ctx, sl); err != nil {
-			return err
+			return evictedAny, err
 		}
+		evictedAny = true
 		s.Store.RecordAction(model, sl.Model, "evict_for_memory_history")
 	}
-	return nil
+	return evictedAny, nil
 }
 
 func (s *Scheduler) Release(ctx context.Context, lease models.LeaseHandle) {
@@ -963,6 +1388,19 @@ func (s *Scheduler) Release(ctx context.Context, lease models.LeaseHandle) {
 
 func (s *Scheduler) evictSlotLocked(ctx context.Context, slot *loadedSlot) error {
 	s.stateMu.Lock()
+	cur, exists := s.slots[slot.Model.ID]
+	if !exists {
+		s.stateMu.Unlock()
+		return nil
+	}
+	if cur != slot {
+		s.stateMu.Unlock()
+		return &models.ModelBusyError{Msg: fmt.Sprintf("%s changed state during eviction; retry shortly", slot.Model.ID)}
+	}
+	if slot.State == models.SlotDraining || slot.State == models.SlotUnloading {
+		s.stateMu.Unlock()
+		return &models.ModelBusyError{Msg: fmt.Sprintf("%s is draining for another model; retry shortly", slot.Model.ID)}
+	}
 	slot.State = models.SlotDraining
 	active := slot.ActiveRequests
 	if active > 0 {
@@ -984,23 +1422,30 @@ func (s *Scheduler) evictSlotLocked(ctx context.Context, slot *loadedSlot) error
 
 	if active > 0 {
 		drainTimeoutSec := s.MemoryConfig().DrainTimeoutSec
-		timer := time.NewTimer(time.Duration(drainTimeoutSec * float64(time.Second)))
-		defer timer.Stop()
-		select {
-		case <-drainCh:
-		case <-timer.C:
+		waitErr := s.waitDrainUnlocked(ctx, drainCh, time.Duration(drainTimeoutSec*float64(time.Second)))
+		if waitErr != nil {
 			s.stateMu.Lock()
-			slot.State = models.SlotReady
+			if s.slots[slot.Model.ID] == slot && slot.State == models.SlotDraining {
+				slot.State = models.SlotReady
+			}
 			s.stateMu.Unlock()
-			return &models.DrainTimeoutError{Msg: fmt.Sprintf("Timed out draining %s", slot.Model.ID)}
-		case <-ctx.Done():
-			s.stateMu.Lock()
-			slot.State = models.SlotReady
-			s.stateMu.Unlock()
-			return ctx.Err()
+			if errors.Is(waitErr, errDrainTimeout) {
+				return &models.DrainTimeoutError{Msg: fmt.Sprintf("Timed out draining %s", slot.Model.ID)}
+			}
+			return waitErr
 		}
 	}
+
 	s.stateMu.Lock()
+	if s.slots[slot.Model.ID] != slot {
+		s.stateMu.Unlock()
+		return nil
+	}
+	if slot.ActiveRequests > 0 {
+		slot.State = models.SlotReady
+		s.stateMu.Unlock()
+		return &models.ModelBusyError{Msg: fmt.Sprintf("%s became busy during eviction; retry shortly", slot.Model.ID)}
+	}
 	slot.State = models.SlotUnloading
 	s.stateMu.Unlock()
 
@@ -1008,13 +1453,17 @@ func (s *Scheduler) evictSlotLocked(ctx context.Context, slot *loadedSlot) error
 	if err == nil {
 		if stopErr := ad.Stop(context.Background(), slot.Model); stopErr != nil {
 			s.stateMu.Lock()
-			slot.State = models.SlotReady
+			if s.slots[slot.Model.ID] == slot {
+				slot.State = models.SlotReady
+			}
 			s.stateMu.Unlock()
 			return &models.AdapterOperationError{Msg: fmt.Sprintf("Failed to stop %s: %v", slot.Model.ID, stopErr)}
 		}
 	}
 	s.stateMu.Lock()
-	delete(s.slots, slot.Model.ID)
+	if s.slots[slot.Model.ID] == slot {
+		delete(s.slots, slot.Model.ID)
+	}
 	delete(s.readmit, slot.Model.ID)
 	delete(s.prefillWarm, slot.Model.ID)
 	s.stateMu.Unlock()
@@ -1109,7 +1558,7 @@ func (s *Scheduler) ReapIdleOnce(ctx context.Context) []string {
 	s.stateMu.Lock()
 	var due []*loadedSlot
 	for _, sl := range s.slots {
-		if s.slotIsIdleOrPrefillOnlyLocked(sl) && sl.Model.IdleTTLSec > 0 && now-sl.LastUsedAt >= sl.Model.IdleTTLSec {
+		if sl.State == models.SlotReady && s.slotIsIdleOrPrefillOnlyLocked(sl) && sl.Model.IdleTTLSec > 0 && now-sl.LastUsedAt >= sl.Model.IdleTTLSec {
 			due = append(due, sl)
 		}
 	}
@@ -1652,7 +2101,6 @@ func (s *Scheduler) SpeculativePrefill(ctx context.Context, req models.InvokeReq
 
 var (
 	routeKeyRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,32}$`)
-	mdnsLocalRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.local$`)
 	asciiCodeRe = regexp.MustCompile(`(?i)(?:` + "```" + `|\b(?:python|javascript|typescript|rust|golang|java|cpp|bash|shell|zsh|sql|regex|json|yaml|dockerfile|kubernetes|pytest|unittest|git|curl|fastapi|pydantic|asyncio|numpy|pandas|traceback|exception|stacktrace|syntaxerror|typeerror|valueerror|keyerror|attributeerror|segfault|nullpointer|errno|bug|debug|refactor|function|def|import|const|return|select)\b|c\+\+|error:)`)
 	zhCodeRe    = regexp.MustCompile(`(?:代码|编程|函数|脚本|报错|异常|堆栈|调试|重构|单测|单元测试|正则|算法|源码|编译|语法错误)`)
 	zhCharRe    = regexp.MustCompile(`[\p{Han}]`)
@@ -1711,26 +2159,7 @@ func ExtractLastUserText(messages []any) string {
 }
 
 func AllowedLocalOrLANHost(host string) bool {
-	if host == "" {
-		return false
-	}
-	low := strings.ToLower(host)
-	if low == "localhost" || mdnsLocalRe.MatchString(low) {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() {
-		return true
-	}
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return false
-	}
-	return ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
-		(ip4[0] == 192 && ip4[1] == 168) || (ip4[0] == 169 && ip4[1] == 254)
+	return adapters.AllowedLocalOrLANHost(host)
 }
 
 func ValidateAutoRouteConfig(model models.ModelSpec, modelsByID map[string]models.ModelSpec) []string {

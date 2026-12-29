@@ -436,12 +436,33 @@ func probeBinaryInstall(engine string, engModels []models.ModelSpec, home string
 		defaultPath = filepath.Join(lib, "splash-current")
 	}
 
+	var localModels []models.ModelSpec
+	remoteLlamaCount := 0
+	for _, m := range engModels {
+		if !splash && m.IsRemoteLlamaCpp() {
+			remoteLlamaCount++
+			continue
+		}
+		localModels = append(localModels, m)
+	}
+
 	configuredSet := map[string]bool{}
-	if len(engModels) == 0 {
+	if len(localModels) == 0 {
+		if !splash && remoteLlamaCount > 0 && !isExecutableFile(defaultPath) {
+			report := newHealth(engine)
+			report.Healthy = true
+			report.Notes = append(report.Notes, "Remote llama_cpp endpoint(s) configured; local llama-server not required.")
+			return installation{
+				Health:       report,
+				Binary:       binary,
+				RunningFrom:  map[string]bool{},
+				Dependencies: map[string]string{},
+			}
+		}
 		configuredSet[defaultPath] = true
 	} else {
-		for i := range engModels {
-			m := &engModels[i]
+		for i := range localModels {
+			m := &localModels[i]
 			if splash {
 				configuredSet[configuredPath(m, key, defaultPath, home)] = true
 			} else if sb, ok := m.EngineConfig["server_bin"].(string); ok && sb != "" {
@@ -550,8 +571,8 @@ func probeBinaryInstall(engine string, engModels []models.ModelSpec, home string
 	if !splash && inst.Health.Healthy && len(configuredSet) == 1 && configuredSet[defaultPath] &&
 		filepath.Base(filepath.Dir(defaultPath)) == "llama-b12631" && !lexists(link) {
 		allDefault := true
-		for i := range engModels {
-			m := &engModels[i]
+		for i := range localModels {
+			m := &localModels[i]
 			if sb, ok := m.EngineConfig["server_bin"].(string); ok && sb != "" {
 				allDefault = false
 				break
@@ -1232,6 +1253,17 @@ func checkModelHealth(cfg *config.TarmacConfig, m models.ModelSpec, vol models.V
 	if m.Engine == "auto_route" {
 		notes := scheduler.ValidateAutoRouteConfig(m, modelsByID)
 		return ModelHealth{ModelID: m.ID, Engine: m.Engine, PathExists: len(notes) == 0, Notes: notes}
+	}
+	if m.IsRemoteLlamaCpp() {
+		mh := ModelHealth{ModelID: m.ID, Engine: m.Engine, PathExists: true, Notes: []string{}}
+		if err := adapters.ValidateRemoteLlamaConfig(m); err != nil {
+			mh.PathExists = false
+			mh.Notes = append(mh.Notes, err.Error())
+		}
+		if m.EstRamGB > cfg.Memory.HardBudgetGB {
+			mh.Notes = append(mh.Notes, fmt.Sprintf("Estimate exceeds the global %g GiB hard budget.", cfg.Memory.HardBudgetGB))
+		}
+		return mh
 	}
 	_, sErr := os.Stat(m.ExpandedPath())
 	pathExists := (!m.RequiresExternalSSD() || vol.Mounted) && sErr == nil

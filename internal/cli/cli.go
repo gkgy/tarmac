@@ -429,7 +429,9 @@ func cmdModels(args []string, globalJSON bool) int {
 	fmt.Fprintln(tw, "Model\tModality\tEngine\tTier\tGiB\tExists\tPath")
 	for _, m := range cat.Models {
 		exists := "no"
-		if _, err := os.Stat(m.ExpandedPath()); err == nil {
+		if m.IsRemoteLlamaCpp() {
+			exists = "remote"
+		} else if _, err := os.Stat(m.ExpandedPath()); err == nil {
 			exists = "yes"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%g\t%s\t%s\n", m.ID, m.Modality, m.Engine, m.Tier, m.EstRamGB, exists, m.Path)
