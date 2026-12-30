@@ -181,7 +181,7 @@
       <path d="M31 17H33V22H31ZM31 26H33V31H31ZM31 35H33V40H31ZM23 47H25V52H22ZM27 47H29V52H26ZM35 47H37L38 52H35ZM39 47H41L42 52H39Z" fill="#eff3f7"/>
       <path d="M32 11L34 15L34.5 25L46 32V35L34.5 31L34 40L39 43V46L32 44L25 46V43L30 40L29.5 31L18 35V32L29.5 25L30 15Z" transform="rotate(37 32 29)" fill="#ffc46a"/>
     </svg>
-    <div><div class="wordmark-title"><h1>Tarmac</h1><span class="version-pill" id="app-version">v1.0.1</span></div><small data-i18n="brand">本地 AI 跑道</small></div>
+    <div><div class="wordmark-title"><h1>Tarmac</h1><span class="version-pill" id="app-version">v1.0.2</span></div><small data-i18n="brand">本地 AI 跑道</small></div>
   </div>
   <div class="row"><small id="connection" role="status">正在连接</small><button id="guide-toggle" type="button" aria-controls="guide" aria-expanded="true" data-i18n="guide">使用指南</button><button id="lang" type="button" lang="en" aria-label="Switch to English">EN</button><button id="theme" type="button">浅色</button></div>
 </header>
@@ -1506,7 +1506,7 @@ const flights = {
     body: value => ({prompt: value, async_mode: true})},
   ocr: {modalities: ["ocr"], endpoint: "/v1/ocr", field: "imagePath", body: value => ({path: value})},
   tts: {modalities: ["tts"], endpoint: "/v1/audio/speech", field: "speechText",
-    body: value => ({input: value, voice: "bright-male"})}
+    body: value => ({input: value})}
 };
 function setFlight() {
   const flight = flights[byId("flight-type").value];

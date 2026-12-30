@@ -41,12 +41,13 @@ import (
 
 var Engines = []string{
 	"llama_cpp", "splash", "omlx", "h3metal", "h3capp", "strata",
-	"comfyui", "faster_whisper", "qwen3_tts", "ocr",
+	"comfyui", "faster_whisper", "qwen3_tts", "pokka_tts", "ocr",
 }
 
 var enginePackages = map[string]map[string]string{
 	"faster_whisper": {"faster-whisper": "faster_whisper"},
 	"qwen3_tts":      {"mlx-audio": "mlx_audio", "mlx": "mlx.core"},
+	"pokka_tts":      {"pokka-tts": "pokka"},
 	"ocr":            {"transformers": "transformers", "torch": "torch"},
 	"h3metal":        {"h3metal": "h3metal"},
 }
@@ -63,6 +64,7 @@ var remoteAPIs = map[string]remoteAPI{
 	"faster-whisper": {URL: "https://pypi.org/pypi/faster-whisper/json", Source: "pypi"},
 	"mlx-audio":      {URL: "https://pypi.org/pypi/mlx-audio/json", Source: "pypi"},
 	"mlx":            {URL: "https://pypi.org/pypi/mlx/json", Source: "pypi"},
+	"pokka-tts":      {URL: "https://pypi.org/pypi/pokka-tts/json", Source: "pypi"},
 	"h3metal":        {URL: "https://pypi.org/pypi/h3metal/json", Source: "pypi"},
 }
 
@@ -140,6 +142,7 @@ type DoctorReport struct {
 	Tips           []string                   `json:"tips"`
 	LegacyWarnings []string                   `json:"legacy_warnings"`
 	ClientSync     []clients.ClientSyncReport `json:"client_sync"`
+	SSDCacheChecks []SSDCacheCheck            `json:"ssd_cache_checks"`
 }
 
 type UpgradePlan struct {
@@ -886,7 +889,7 @@ func probeEngine(engine string, engModels []models.ModelSpec, cfg *config.Tarmac
 	switch engine {
 	case "llama_cpp", "splash":
 		return probeBinaryInstall(engine, engModels, home)
-	case "faster_whisper", "qwen3_tts", "ocr":
+	case "faster_whisper", "qwen3_tts", "pokka_tts", "ocr":
 		inst := probeVenvInstall(engine, engModels, home)
 		if engine == "ocr" {
 			ocrDir := filepath.Join(modelsRoot, "OCR", "GLM-OCR")
@@ -1375,6 +1378,7 @@ func RunDoctorWithHome(cfg *config.TarmacConfig, catalog *models.ModelCatalog, c
 	expectedURL := fmt.Sprintf("http://%s:%d/v1", cfg.Server.Host, cfg.Server.Port)
 	syncRep := clients.CheckPiModelsConsistency(home, catalog, expectedURL, false, false, true, "")
 
+	ssdChecks := checkSSDCacheWear(cfg, catalog, home)
 	tips := []string{}
 	if !cachesIsolated {
 		tips = append(tips, "External SSD cache and output isolation could not be verified.")
@@ -1387,6 +1391,7 @@ func RunDoctorWithHome(cfg *config.TarmacConfig, catalog *models.ModelCatalog, c
 		Tips:           tips,
 		LegacyWarnings: legacyWarnings,
 		ClientSync:     []clients.ClientSyncReport{syncRep},
+		SSDCacheChecks: ssdChecks,
 	}
 }
 
@@ -1616,7 +1621,7 @@ func planForInstallation(inst *installation, home string, protected []string) Up
 			}
 		}
 	}
-	if trusted && (engine == "faster_whisper" || engine == "qwen3_tts" || engine == "h3metal") &&
+	if trusted && (engine == "faster_whisper" || engine == "qwen3_tts" || engine == "pokka_tts" || engine == "h3metal") &&
 		health.Healthy && pipReady(inst.Path) && trustedPath(venvRoot(inst.Path), protected, true) {
 		var pkgKeys []string
 		for k := range health.Versions {
@@ -2460,7 +2465,7 @@ func ApplyUpgradeWithHome(ctx context.Context, engine string, cfg *config.Tarmac
 	affected := []string{engine}
 	if plan.Strategy == "pip_venv" && inst.Path != "" {
 		owner := venvRoot(inst.Path)
-		for _, other := range []string{"faster_whisper", "qwen3_tts", "ocr", "h3metal", "comfyui"} {
+		for _, other := range []string{"faster_whisper", "qwen3_tts", "pokka_tts", "ocr", "h3metal", "comfyui"} {
 			if other == engine {
 				continue
 			}

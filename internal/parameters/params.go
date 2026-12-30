@@ -207,6 +207,12 @@ func ApplyDefaults(req models.InvokeRequest, defaults map[string]any) models.Inv
 	if req.Payload["max_completion_tokens"] != nil {
 		delete(missing, "max_tokens")
 	}
+	if req.Payload["lang"] != nil {
+		delete(missing, "language")
+	}
+	if req.Payload["language"] != nil {
+		delete(missing, "lang")
+	}
 	if len(missing) == 0 {
 		return req
 	}

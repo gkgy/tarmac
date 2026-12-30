@@ -1091,11 +1091,8 @@ func (a *LlamaCppAdapter) startRemoteInner(ctx context.Context, model models.Mod
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		tail := strings.TrimSpace(out)
-		if len(tail) > 512 {
-			tail = tail[len(tail)-512:]
-		}
-		return &models.AdapterOperationError{Msg: fmt.Sprintf("%s: remote SSH start on %s failed: %v; %s", model.ID, cfg.SSHHost, sshErr, tail)}
+		diag := FormatStartupLog(out)
+		return &models.AdapterOperationError{Msg: fmt.Sprintf("%s: remote SSH start on %s failed: %v; %s", model.ID, cfg.SSHHost, sshErr, diag)}
 	}
 	remotePID := parseRemotePID(out)
 
@@ -1167,11 +1164,8 @@ func (a *LlamaCppAdapter) stopRemoteProcess(ctx context.Context, cfg RemoteLlama
 		if !a.probeRemoteHealth(ctx, cfg.BaseURL, probeTimeout) && !a.tcpProbe(ctx, probeAddr, probeTimeout) {
 			return nil
 		}
-		tail := strings.TrimSpace(out)
-		if len(tail) > 256 {
-			tail = tail[len(tail)-256:]
-		}
-		return &models.AdapterOperationError{Msg: fmt.Sprintf("remote SSH stop on %s failed: %v; %s", cfg.SSHHost, sshErr, tail)}
+		diag := FormatStartupLog(out)
+		return &models.AdapterOperationError{Msg: fmt.Sprintf("remote SSH stop on %s failed: %v; %s", cfg.SSHHost, sshErr, diag)}
 	}
 
 	// Briefly verify /health has dropped so remote VRAM release is confirmed.

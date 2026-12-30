@@ -112,3 +112,62 @@ func TestDoctorSymlinkUpgradeAndRollback(t *testing.T) {
 		t.Fatalf("expected symlink rolled back to llama-b200, got %s", targetAfter)
 	}
 }
+
+func TestDoctorPokkaTtsVenvProbeAndUpgradePlan(t *testing.T) {
+	if _, ok := enginePackages["pokka_tts"]; !ok || enginePackages["pokka_tts"]["pokka-tts"] != "pokka" {
+		t.Fatalf("expected enginePackages[pokka_tts] to map pokka-tts->pokka, got %#v", enginePackages["pokka_tts"])
+	}
+	if api, ok := remoteAPIs["pokka-tts"]; !ok || api.Source != "pypi" || api.URL != "https://pypi.org/pypi/pokka-tts/json" {
+		t.Fatalf("unexpected remoteAPIs[pokka-tts]: %#v", api)
+	}
+
+	home := t.TempDir()
+	venvDir := filepath.Join(home, "AI", "pokka-tts", ".venv")
+	pyExe := filepath.Join(venvDir, "bin", "python")
+	spDir := filepath.Join(venvDir, "lib", "python3.12", "site-packages", "pokka")
+	for _, d := range []string{filepath.Dir(pyExe), spDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakePy := "#!/bin/sh\necho '{\"pokka-tts\": \"0.5.1\"}'\n"
+	if err := os.WriteFile(pyExe, []byte(fakePy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.FreshConfig(filepath.Join(home, ".tarmac"))
+	cfg.Storage.UserStorage = true
+	cfg.Storage.ExternalRoot = filepath.Join(home, "storage")
+	cfg.Storage.ModelsRoot = filepath.Join(home, "storage", "Models")
+	cfg.Storage.CachesRoot = filepath.Join(home, "storage", "Caches")
+	cfg.Storage.OutputsRoot = filepath.Join(home, "storage", "outputs")
+	cfg.Storage.MinFreeGB = 0
+	_ = os.MkdirAll(cfg.Storage.OutputsRoot, 0o755)
+	cat := &models.ModelCatalog{Models: []models.ModelSpec{}}
+
+	rep := RunDoctorWithHome(cfg, cat, false, home)
+	var pokkaHealth *EngineHealth
+	for i := range rep.Engines {
+		if rep.Engines[i].Engine == "pokka_tts" {
+			pokkaHealth = &rep.Engines[i]
+			break
+		}
+	}
+	if pokkaHealth == nil {
+		t.Fatal("expected pokka_tts in DoctorReport.Engines")
+	}
+	if !pokkaHealth.Healthy || pokkaHealth.Versions["pokka-tts"] != "0.5.1" {
+		t.Fatalf("unexpected pokka_tts health: %+v", pokkaHealth)
+	}
+
+	plans, err := PlanUpgradesWithHome(cfg, cat, "pokka_tts", false, home)
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("PlanUpgradesWithHome(pokka_tts) failed: err=%v plans=%+v", err, plans)
+	}
+	if plans[0].Strategy != "pip_venv" || !plans[0].SafeAutoApply {
+		t.Fatalf("expected safe pip_venv upgrade plan for pokka_tts, got %+v", plans[0])
+	}
+}

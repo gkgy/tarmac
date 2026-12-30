@@ -72,3 +72,30 @@ func TestLoadRepoConfigsAndRealHomeConfigReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestRecommendedMemoryQuickReferenceTable(t *testing.T) {
+	cases := []struct {
+		totalGB   float64
+		softGB    float64
+		hardGB    float64
+		microGB   float64
+		reserveGB float64
+	}{
+		{totalGB: 16, softGB: 9.92, hardGB: 12.32, microGB: 3.00, reserveGB: 3.68},
+		{totalGB: 24, softGB: 14.88, hardGB: 18.48, microGB: 3.00, reserveGB: 5.52},
+		{totalGB: 32, softGB: 19.84, hardGB: 24.64, microGB: 3.00, reserveGB: 7.36},
+		{totalGB: 64, softGB: 39.68, hardGB: 49.28, microGB: 4.00, reserveGB: 14.72},
+	}
+	for _, tc := range cases {
+		got := config.RecommendedMemory(tc.totalGB)
+		if err := got.Validate(); err != nil {
+			t.Fatalf("RecommendedMemory(%g) failed Validate: %v", tc.totalGB, err)
+		}
+		if got.SoftBudgetGB != tc.softGB || got.HardBudgetGB != tc.hardGB ||
+			got.MicroBudgetGB != tc.microGB || got.SystemReserveGB != tc.reserveGB {
+			t.Errorf("RecommendedMemory(%g) = (soft=%.2f hard=%.2f micro=%.2f reserve=%.2f), want (%.2f %.2f %.2f %.2f)",
+				tc.totalGB, got.SoftBudgetGB, got.HardBudgetGB, got.MicroBudgetGB, got.SystemReserveGB,
+				tc.softGB, tc.hardGB, tc.microGB, tc.reserveGB)
+		}
+	}
+}

@@ -42,3 +42,44 @@ func TestDiscoverPassesBasePortsToProbeExternalEngines(t *testing.T) {
 		t.Fatalf("expected custom Strata port 19444 passed to probeExternalEnginesFn, got %#v", captured)
 	}
 }
+
+func TestDiscoverSplashLiveAndDiskSetMaxCacheDiskZero(t *testing.T) {
+	home := t.TempDir()
+	spDir := filepath.Join(home, ".splash", "models", "attached-splash")
+	_ = os.MkdirAll(spDir, 0o755)
+	_ = os.WriteFile(filepath.Join(spDir, "model.json"), []byte(`{"model_id":"demo/attached"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(spDir, "weights.gguf"), make([]byte, 4096), 0o644)
+
+	origProbe := probeExternalEnginesFn
+	t.Cleanup(func() { probeExternalEnginesFn = origProbe })
+
+	pid := 42424
+	fp := 12.0
+	probeExternalEnginesFn = func(_ map[int]struct{}, _ *memory.ProcessSnapshot, _ []models.ModelSpec, _ map[int]string) ([]models.ExternalServiceStatus, memory.ProcessSnapshot) {
+		return []models.ExternalServiceStatus{
+			{
+				Name:        "Splash",
+				Port:        8000,
+				Listening:   true,
+				PID:         &pid,
+				FootprintGB: &fp,
+				Models:      []string{"demo/attached", "demo/live-only"},
+			},
+		}, memory.ProcessSnapshot{}
+	}
+
+	res, err := Discover([]string{"splash"}, nil, home, []string{}, true, nil)
+	if err != nil {
+		t.Fatalf("Discover splash failed: %v", err)
+	}
+	cands, _ := res["candidates"].([]map[string]any)
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 splash candidates (disk attached + live only), got %d: %#v", len(cands), cands)
+	}
+	for _, c := range cands {
+		ec, _ := c["engine_config"].(map[string]any)
+		if ec["max_cache_disk"] != "0" {
+			t.Fatalf("expected splash candidate %v to set max_cache_disk=\"0\", got %#v", c["name"], ec)
+		}
+	}
+}

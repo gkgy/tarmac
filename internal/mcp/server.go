@@ -160,11 +160,12 @@ func AllTools() []ToolDef {
 		},
 		{
 			Name:        "tarmac_speak",
-			Description: "Synthesize speech and return the local WAV path, media type, and byte count.",
+			Description: "Synthesize speech and return the local WAV path, media type, and byte count. Optional voice, language, and instruct parameters are forwarded as supported by the selected TTS model.",
 			InputSchema: objSchema(map[string]any{
 				"model":    map[string]any{"type": "string"},
 				"text":     map[string]any{"type": "string"},
-				"voice":    map[string]any{"type": "string", "default": "bright-male"},
+				"voice":    map[string]any{"type": "string"},
+				"language": map[string]any{"type": "string"},
 				"instruct": map[string]any{"type": "string"},
 			}, "model", "text"),
 		},
@@ -446,11 +447,14 @@ func (s *Server) CallTool(name string, args map[string]any) (any, error) {
 	case "tarmac_transcribe":
 		return s.doJSON("POST", "/v1/audio/transcriptions", nonNilMap(args, "model", "path"))
 	case "tarmac_speak":
-		payload := nonNilMap(args, "model", "voice", "instruct")
-		payload["input"] = args["text"]
-		if _, ok := payload["voice"]; !ok {
-			payload["voice"] = "bright-male"
+		payload := nonNilMap(args, "model", "voice", "language", "instruct")
+		if v, ok := payload["voice"].(string); ok && strings.TrimSpace(v) == "" {
+			delete(payload, "voice")
 		}
+		if l, ok := payload["language"].(string); ok && strings.TrimSpace(l) == "" {
+			delete(payload, "language")
+		}
+		payload["input"] = args["text"]
 		b, _ := json.Marshal(payload)
 		req, _ := http.NewRequest("POST", s.baseURL+"/v1/audio/speech", bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")

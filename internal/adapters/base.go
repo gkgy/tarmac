@@ -133,10 +133,35 @@ func (b *LocalBase) Environment(extra map[string]string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range extra {
-		env = append(env, k+"="+v)
+	if len(extra) == 0 {
+		return env, nil
 	}
-	return env, nil
+	filtered := make([]string, 0, len(env)+len(extra))
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			if _, overridden := extra[k]; overridden {
+				continue
+			}
+		}
+		filtered = append(filtered, kv)
+	}
+	for k, v := range extra {
+		filtered = append(filtered, k+"="+v)
+	}
+	return filtered, nil
+}
+
+func (b *LocalBase) externalTempEnv() (map[string]string, error) {
+	tmpDir, err := b.OutputDirectory("tmp")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		"TMPDIR":  tmpDir,
+		"TMP":     tmpDir,
+		"TEMP":    tmpDir,
+		"TEMPDIR": tmpDir,
+	}, nil
 }
 
 func (b *LocalBase) OutputDirectory(sub string) (string, error) {
@@ -263,11 +288,15 @@ func TerminateProc(mp *ManagedProc) {
 }
 
 func (b *LocalBase) RunCommand(ctx context.Context, model models.ModelSpec, args []string, stdin []byte, onOutput func([]byte)) (string, error) {
-	return b.runCommandWithHook(ctx, model, args, stdin, onOutput, nil)
+	return b.runCommandWithHook(ctx, model, args, stdin, nil, onOutput, nil)
 }
 
-func (b *LocalBase) runCommandWithHook(ctx context.Context, model models.ModelSpec, args []string, stdin []byte, onOutput func([]byte), onStart func(pid int) func()) (string, error) {
-	env, err := b.Environment(nil)
+func (b *LocalBase) RunCommandWithEnv(ctx context.Context, model models.ModelSpec, args []string, stdin []byte, extraEnv map[string]string, onOutput func([]byte)) (string, error) {
+	return b.runCommandWithHook(ctx, model, args, stdin, extraEnv, onOutput, nil)
+}
+
+func (b *LocalBase) runCommandWithHook(ctx context.Context, model models.ModelSpec, args []string, stdin []byte, extraEnv map[string]string, onOutput func([]byte), onStart func(pid int) func()) (string, error) {
+	env, err := b.Environment(extraEnv)
 	if err != nil {
 		return "", err
 	}
@@ -334,11 +363,8 @@ func (b *LocalBase) runCommandWithHook(ctx context.Context, model models.ModelSp
 	}
 	memory.ForgetManagedSlot(rec)
 	if waitErr != nil {
-		tail := strings.TrimSpace(outBuf.String())
-		if len(tail) > 512 {
-			tail = tail[len(tail)-512:]
-		}
-		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: command failed: %v; %s", model.ID, waitErr, tail)}
+		diag := FormatStartupLog(outBuf.String())
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: command failed: %v; %s", model.ID, waitErr, diag)}
 	}
 	return outBuf.String(), nil
 }
@@ -617,16 +643,17 @@ func (a *ManagedHTTPBase) StartManaged(ctx context.Context, model models.ModelSp
 	srv.Proc = proc
 	if err := a.WaitReady(ctx, model, srv); err != nil {
 		TerminateProc(proc)
-		tail := ""
+		diag := ""
 		if a.IncludeStartupLog {
 			if raw, rErr := os.ReadFile(logPath); rErr == nil {
-				if len(raw) > 1024 {
-					raw = raw[len(raw)-1024:]
-				}
-				tail = strings.TrimSpace(string(raw))
+				diag = FormatStartupLog(string(raw))
 			}
 		}
-		return &models.AdapterOperationError{Msg: fmt.Sprintf("%s: %s at %s: %v; log=%s; %s", model.ID, a.AdapterName, srv.URL, err, logPath, tail)}
+		safeLogPath := SanitizeStartupLog(logPath)
+		if diag != "" {
+			return &models.AdapterOperationError{Msg: fmt.Sprintf("%s: %s at %s: %v; log=%s; %s", model.ID, a.AdapterName, srv.URL, err, safeLogPath, diag)}
+		}
+		return &models.AdapterOperationError{Msg: fmt.Sprintf("%s: %s at %s: %v; log=%s", model.ID, a.AdapterName, srv.URL, err, safeLogPath)}
 	}
 	a.setServer(model.ID, srv)
 	return nil
@@ -917,9 +944,13 @@ func (c *CommandBase) SupportedModalities() map[models.Modality]bool { return c.
 func (c *CommandBase) ActiveHTTPPort(models.ModelSpec) *int          { return nil }
 
 func (c *CommandBase) RunCommand(ctx context.Context, model models.ModelSpec, args []string, stdin []byte, onOutput func([]byte)) (string, error) {
+	return c.RunCommandWithEnv(ctx, model, args, stdin, nil, onOutput)
+}
+
+func (c *CommandBase) RunCommandWithEnv(ctx context.Context, model models.ModelSpec, args []string, stdin []byte, extraEnv map[string]string, onOutput func([]byte)) (string, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	return c.LocalBase.runCommandWithHook(runCtx, model, args, stdin, onOutput, func(pid int) func() {
+	return c.LocalBase.runCommandWithHook(runCtx, model, args, stdin, extraEnv, onOutput, func(pid int) func() {
 		c.mu.Lock()
 		if c.activePIDs[model.ID] == nil {
 			c.activePIDs[model.ID] = map[int]context.CancelFunc{}

@@ -735,6 +735,23 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		flusher.Flush()
 
+		wroteAny := false
+		tailNL := 0
+		updateTailNL := func(b []byte) {
+			for _, c := range b {
+				if c == '\r' {
+					continue
+				}
+				if c == '\n' {
+					if tailNL < 2 {
+						tailNL++
+					}
+				} else {
+					tailNL = 0
+				}
+			}
+		}
+
 		for {
 			select {
 			case <-r.Context().Done():
@@ -744,6 +761,27 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					if streamErr := sess.Body.Err(); streamErr != nil {
 						if s.Store != nil {
 							s.Store.RecordIncident(model, "stream", streamErr)
+						}
+						if r.Context().Err() == nil {
+							if wroteAny && tailNL < 2 {
+								_, _ = w.Write([]byte(strings.Repeat("\n", 2-tailNL)))
+							}
+							errMsg := adapters.SanitizeStartupLog(streamErr.Error())
+							if errMsg == "" {
+								errMsg = "Upstream stream interrupted"
+							}
+							if b, mErr := json.Marshal(map[string]any{
+								"error": map[string]any{
+									"message": errMsg,
+									"type":    "server_error",
+									"code":    "upstream_stream_error",
+								},
+							}); mErr == nil {
+								_, _ = w.Write([]byte("data: "))
+								_, _ = w.Write(b)
+								_, _ = w.Write([]byte("\n\n"))
+								flusher.Flush()
+							}
 						}
 						return
 					}
@@ -755,6 +793,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				if _, wErr := w.Write(chunk); wErr != nil {
 					return
+				}
+				if len(chunk) > 0 {
+					wroteAny = true
+					updateTailNL(chunk)
 				}
 				flusher.Flush()
 			}
@@ -1442,13 +1484,19 @@ func (s *Server) handleV1Responses(w http.ResponseWriter, r *http.Request) {
 						if s.Store != nil {
 							s.Store.RecordIncident(model, "stream", streamErr)
 						}
-						_ = writeResponsesSSE(w, flusher, "response.failed", map[string]any{
-							"type": "response.failed",
-							"response": map[string]any{
-								"id": respID, "object": "response", "created_at": createdAt, "status": "failed",
-								"model": modelName, "error": map[string]any{"message": streamErr.Error()},
-							},
-						})
+						if r.Context().Err() == nil {
+							errMsg := adapters.SanitizeStartupLog(streamErr.Error())
+							if errMsg == "" {
+								errMsg = "Upstream stream interrupted"
+							}
+							_ = writeResponsesSSE(w, flusher, "response.failed", map[string]any{
+								"type": "response.failed",
+								"response": map[string]any{
+									"id": respID, "object": "response", "created_at": createdAt, "status": "failed",
+									"model": modelName, "error": map[string]any{"message": errMsg},
+								},
+							})
+						}
 						return
 					}
 					type indexedOutput struct {
@@ -2806,7 +2854,16 @@ func (s *Server) handleOnboardApply(w http.ResponseWriter, r *http.Request) {
 			if q, ok := c["quantization"].(string); ok && q != "" {
 				quantPtr = &q
 			}
-			ec, _ := c["engine_config"].(map[string]any)
+			ecSrc, _ := c["engine_config"].(map[string]any)
+			ec := make(map[string]any, len(ecSrc)+1)
+			for k, v := range ecSrc {
+				ec[k] = v
+			}
+			if engStr == "splash" {
+				if _, exists := ec["max_cache_disk"]; !exists {
+					ec["max_cache_disk"] = "0"
+				}
+			}
 			spec := models.ModelSpec{
 				ID: id, Name: fmt.Sprintf("%v", c["name"]), Modality: models.Modality(fmt.Sprintf("%v", c["modality"])),
 				Engine: engStr, Path: pStr, EstRamGB: est, Tier: tier, IdleTTLSec: ttl,

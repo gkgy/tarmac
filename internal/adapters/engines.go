@@ -22,14 +22,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gkgy/tarmac/internal/config"
 	"github.com/gkgy/tarmac/internal/memory"
 	"github.com/gkgy/tarmac/internal/models"
+	"github.com/gkgy/tarmac/internal/parameters"
 	"github.com/google/uuid"
 )
 
-// BuildDefaultRegistry registers all 12 real local engine adapters.
+// BuildDefaultRegistry registers all 13 real local engine adapters.
 func BuildDefaultRegistry(cfg config.StorageConfig) *Registry {
 	reg := NewRegistry()
 	for _, a := range []EngineAdapter{
@@ -38,6 +40,7 @@ func BuildDefaultRegistry(cfg config.StorageConfig) *Registry {
 		NewH3MetalAdapter(cfg),
 		NewFasterWhisperAdapter(cfg),
 		NewQwen3TtsAdapter(cfg),
+		NewPokkaTtsAdapter(cfg),
 		NewH3cAppAdapter(cfg, ""),
 		NewOllamaAdapter(cfg),
 		NewLMStudioAdapter(cfg),
@@ -324,7 +327,7 @@ var (
 	splashBoolFlags     = []string{"--allow-idle-sleep", "--announce-served-name", "--disable-ane", "--recalibrate-ane", "--strict-thinking"}
 	splashReservedFlags = []string{
 		"-h", "--help", "--api-key", "--binary", "--cache-dir", "--cache-history-spacing",
-		"--host", "--max-cache-disk", "--model", "--model-dir", "--no-webui", "--offline",
+		"--host", "--max-cache-disk", "--max-cache-disk-writes", "--model", "--model-dir", "--no-webui", "--offline",
 		"--persistent-cache", "--port", "--serve-record",
 	}
 	splashSizeRe  = regexp.MustCompile(`^(\d+(?:\.\d+)?)(K|M|G|KB|MB|GB|KIB|MIB|GIB)?$`)
@@ -337,9 +340,10 @@ var (
 )
 
 const (
-	splashMinHistorySpacing = 4096
-	splashMaxContextTokens  = 1_048_576
-	splashMaxNumberChars    = 64
+	defaultSplashMaxCacheDiskWrites = "50G"
+	splashMinHistorySpacing         = 4096
+	splashMaxContextTokens          = 1_048_576
+	splashMaxNumberChars            = 64
 )
 
 func hasASCIIControl(s string) bool {
@@ -365,7 +369,7 @@ func matchFlagPrefix(flag string, candidates []string) string {
 	return ""
 }
 
-func validateSplashMemorySize(modelID, key string, val any, allowOff, allowZero bool) (string, error) {
+func validateSplashMemorySize(modelID, key string, val any, allowAuto, allowOff, allowZero bool) (string, error) {
 	switch v := val.(type) {
 	case bool:
 		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.%s cannot be a boolean", modelID, key)}
@@ -397,7 +401,7 @@ func validateSplashMemorySize(modelID, key string, val any, allowOff, allowZero 
 			return "0", nil
 		}
 		low := strings.ToLower(s)
-		if low == "auto" || (allowOff && low == "off") {
+		if (allowAuto && low == "auto") || (allowOff && low == "off") {
 			return low, nil
 		}
 		upper := strings.ToUpper(s)
@@ -520,13 +524,30 @@ func BuildSplashOptionArgs(model models.ModelSpec, externalRoot, outputsRoot str
 
 	maxCacheDisk := "0"
 	if raw, ok := cfg["max_cache_disk"]; ok && raw != nil {
-		v, err := validateSplashMemorySize(model.ID, "max_cache_disk", raw, false, true)
+		v, err := validateSplashMemorySize(model.ID, "max_cache_disk", raw, true, false, true)
 		if err != nil {
 			return nil, "", err
 		}
 		maxCacheDisk = v
 	}
 	add("--max-cache-disk", maxCacheDisk)
+
+	rawWrites, hasWrites := cfg["max_cache_disk_writes"]
+	if maxCacheDisk == "0" {
+		if hasWrites && rawWrites != nil {
+			return nil, "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.max_cache_disk_writes requires a non-zero max_cache_disk", model.ID)}
+		}
+	} else {
+		maxCacheDiskWrites := defaultSplashMaxCacheDiskWrites
+		if hasWrites && rawWrites != nil {
+			v, err := validateSplashMemorySize(model.ID, "max_cache_disk_writes", rawWrites, false, false, true)
+			if err != nil {
+				return nil, "", err
+			}
+			maxCacheDiskWrites = v
+		}
+		add("--max-cache-disk-writes", maxCacheDiskWrites)
+	}
 
 	persistentCache := false
 	if raw, ok := cfg["persistent_cache"]; ok && raw != nil {
@@ -642,7 +663,7 @@ func BuildSplashOptionArgs(model models.ModelSpec, externalRoot, outputsRoot str
 		{"sparse_kv_memory", "--sparse-kv-memory", false},
 	} {
 		if raw, ok := cfg[pair.key]; ok && raw != nil {
-			v, err := validateSplashMemorySize(model.ID, pair.key, raw, pair.allowOff, false)
+			v, err := validateSplashMemorySize(model.ID, pair.key, raw, true, pair.allowOff, false)
 			if err != nil {
 				return nil, "", err
 			}
@@ -737,7 +758,8 @@ func NewSplashAdapter(cfg config.StorageConfig) *SplashAdapter {
 		sessionKey:      base64.RawURLEncoding.EncodeToString(buf),
 	}
 	sa.ReadyEndpoint = "/v1/models"
-	sa.IncludeStartupLog = false
+	// Startup logs are redacted and bounded (head 1KB + tail 1KB) via FormatStartupLog before surfacing.
+	sa.IncludeStartupLog = true
 	sa.HeadersFn = sa.splashHeaders
 	sa.ReadyFn = sa.splashReady
 	return sa
@@ -803,6 +825,92 @@ func (a *SplashAdapter) splashReady(ctx context.Context, model models.ModelSpec,
 	return false, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: configured Splash model is absent at %s", model.ID, srv.URL)}
 }
 
+func resolveIsolatedDir(modelID, key string, raw any) (string, error) {
+	s, ok := raw.(string)
+	if !ok || hasASCIIControl(s) || splashUnsafeArgRe.MatchString(s) {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid splash engine_config.%s", modelID, key)}
+	}
+	stripped := strings.TrimSpace(s)
+	if stripped == "" {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.%s cannot be empty", modelID, key)}
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(stripped), "/") {
+		if seg == ".." {
+			return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.%s cannot contain '..'", modelID, key)}
+		}
+	}
+	exp := models.ExpandUser(stripped)
+	if !filepath.IsAbs(exp) {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.%s must be absolute", modelID, key)}
+	}
+	resolved, err := memory.ResolvePathWithParents(exp)
+	if err != nil {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.%s could not be resolved: %v", modelID, key, err)}
+	}
+	if fi, err := os.Stat(resolved); err == nil && !fi.IsDir() {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: splash engine_config.%s must be a directory", modelID, key)}
+	}
+	if err := os.MkdirAll(resolved, 0o755); err != nil {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: cannot create splash engine_config.%s: %v", modelID, key, err)}
+	}
+	return resolved, nil
+}
+
+func (a *SplashAdapter) splashProcessEnv(model models.ModelSpec, apiKey string) (map[string]string, error) {
+	cfg := model.EngineConfig
+	var homeDir string
+	if raw, ok := cfg["home_dir"]; ok && raw != nil {
+		var err error
+		homeDir, err = resolveIsolatedDir(model.ID, "home_dir", raw)
+		if err != nil {
+			return nil, err
+		}
+	} else if raw, ok := cfg["state_dir"]; ok && raw != nil {
+		var err error
+		homeDir, err = resolveIsolatedDir(model.ID, "state_dir", raw)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		homeDir, err = a.OutputDirectory("splash-state")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var tmpDir string
+	if raw, ok := cfg["tmp_dir"]; ok && raw != nil {
+		var err error
+		tmpDir, err = resolveIsolatedDir(model.ID, "tmp_dir", raw)
+		if err != nil {
+			return nil, err
+		}
+	} else if raw, ok := cfg["temp_dir"]; ok && raw != nil {
+		var err error
+		tmpDir, err = resolveIsolatedDir(model.ID, "temp_dir", raw)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		tmpDir, err = a.OutputDirectory("tmp")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return map[string]string{
+		"SPLASH_API_KEY":          apiKey,
+		"PYTHONDONTWRITEBYTECODE": "1",
+		"HOME":                    homeDir,
+		"TMPDIR":                  tmpDir,
+		"TMP":                     tmpDir,
+		"TEMP":                    tmpDir,
+		"TEMPDIR":                 tmpDir,
+	}, nil
+}
+
 func (a *SplashAdapter) Start(ctx context.Context, model models.ModelSpec) error {
 	cfg := model.EngineConfig
 	alias := model.ID
@@ -857,7 +965,7 @@ func (a *SplashAdapter) Start(ctx context.Context, model models.ModelSpec) error
 		return err
 	}
 	key := strings.TrimPrefix(hdrs["Authorization"], "Bearer ")
-	homeDir, err := a.OutputDirectory("splash-state")
+	procEnv, err := a.splashProcessEnv(model, key)
 	if err != nil {
 		return err
 	}
@@ -885,11 +993,7 @@ func (a *SplashAdapter) Start(ctx context.Context, model models.ModelSpec) error
 		cwd = prepared
 	}
 	args = append(args, optArgs...)
-	return a.StartManaged(ctx, model, srv, args, cwd, map[string]string{
-		"SPLASH_API_KEY":          key,
-		"PYTHONDONTWRITEBYTECODE": "1",
-		"HOME":                    homeDir,
-	})
+	return a.StartManaged(ctx, model, srv, args, cwd, procEnv)
 }
 
 // --- 3. oMLX Adapter ---
@@ -982,7 +1086,11 @@ func (a *OmlxAdapter) Start(ctx context.Context, model models.ModelSpec) error {
 		exe, "serve", "--host", "127.0.0.1", "--port", strconv.Itoa(portRes.Port),
 		"--model-dir", root, "--base-path", stateDir, "--no-hf-cache", "--max-concurrent-requests", "1",
 	}
-	return a.StartManaged(ctx, model, &ChatServer{URL: fmt.Sprintf("http://127.0.0.1:%d", portRes.Port), Alias: alias}, args, "", nil)
+	tmpEnv, err := a.externalTempEnv()
+	if err != nil {
+		return err
+	}
+	return a.StartManaged(ctx, model, &ChatServer{URL: fmt.Sprintf("http://127.0.0.1:%d", portRes.Port), Alias: alias}, args, "", tmpEnv)
 }
 
 func (a *OmlxAdapter) Stop(ctx context.Context, model models.ModelSpec) error {
@@ -2207,6 +2315,40 @@ def synthesize(mp, out, p):
 op, mp, out = sys.argv[1:4]
 {"asr": transcribe, "tts": synthesize}[op](mp, out, json.load(sys.stdin))`
 
+const pokkaWorkerScript = `import json, os, sys, wave
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["HF_HUB_DISABLE_XET"] = "1"
+import numpy as np
+from pokka import PokkaTTS
+mp, out = sys.argv[1:3]
+p = json.load(sys.stdin)
+backend = str(p.get("backend") or "cpu").strip().lower()
+if backend not in ("cpu", "metal", "auto", "cuda", "wgpu"):
+    raise ValueError(f"Unsupported Pokka backend: {backend}")
+tts = PokkaTTS.from_pretrained(mp, backend=backend)
+kwargs = {
+    "lang": p.get("lang", "zh"),
+    "voice": p.get("voice", "zh"),
+    "temp": float(p.get("temp", 0.25)),
+}
+if p.get("seed") is not None:
+    kwargs["seed"] = int(p["seed"])
+res = tts.generate(p["text"], **kwargs)
+wav = res[0] if isinstance(res, tuple) else res
+audio = np.asarray(wav, dtype=np.float32).reshape(-1)
+if not audio.size or not np.isfinite(audio).all():
+    raise RuntimeError("PokkaTTS returned invalid audio samples")
+peak = float(np.max(np.abs(audio)))
+if peak > 0.0:
+    audio = audio * (0.8 / peak)
+pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+sr = int(getattr(tts, "SAMPLE_RATE", 24000) or 24000)
+with wave.open(str(out), "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    w.writeframes(pcm.tobytes())`
+
 const ocrWorkerScript = `import json, os, sys, time, warnings
 from pathlib import Path
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -2236,6 +2378,7 @@ func DiscoverExternalPythonVenv(home, engine string) string {
 	requiredMod := map[string]string{
 		"faster_whisper": "faster_whisper",
 		"qwen3_tts":      "mlx_audio",
+		"pokka_tts":      "pokka",
 		"ocr":            "transformers",
 	}[engine]
 	matches, _ := filepath.Glob(filepath.Join(home, "AI", "*", ".venv", "bin", "python"))
@@ -2336,6 +2479,75 @@ func (a *FasterWhisperAdapter) Invoke(ctx context.Context, model models.ModelSpe
 	return models.InvokeResult{Data: res}, nil
 }
 
+const (
+	defaultQwen3TtsInstructEN = "A natural, clear voice with precise articulation and a relaxed pace."
+	defaultQwen3TtsInstructZH = "自然清晰、发音标准、语速从容的中文普通话声音。"
+)
+
+var pokkaAllowedBackends = map[string]bool{
+	"cpu":   true,
+	"metal": true,
+	"auto":  true,
+	"cuda":  true,
+	"wgpu":  true,
+}
+
+func containsHan(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsKanaOrHangul(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildQwen3TtsWorkerArgs(text string, payload map[string]any) map[string]any {
+	rawLang, _ := payload["language"].(string)
+	trimmedLang := strings.TrimSpace(rawLang)
+	explicitNonAutoLang := trimmedLang != "" && !strings.EqualFold(trimmedLang, "auto")
+
+	inferredChinese := !explicitNonAutoLang && containsHan(text) && !containsKanaOrHangul(text)
+	language := "Auto"
+	if explicitNonAutoLang {
+		language = trimmedLang
+	} else if inferredChinese {
+		language = "Chinese"
+	}
+
+	instruct := defaultQwen3TtsInstructEN
+	if inferredChinese {
+		instruct = defaultQwen3TtsInstructZH
+	}
+	if v, ok := payload["instruct"].(string); ok && strings.TrimSpace(v) != "" {
+		instruct = v
+	} else if v, ok := payload["instructions"].(string); ok && strings.TrimSpace(v) != "" {
+		instruct = v
+	}
+
+	workerArgs := map[string]any{
+		"text":        text,
+		"instruct":    instruct,
+		"language":    language,
+		"max_tokens":  2048,
+		"temperature": 0.75,
+	}
+	for _, k := range []string{"max_tokens", "temperature", "seed"} {
+		if v, ok := payload[k]; ok && v != nil {
+			workerArgs[k] = v
+		}
+	}
+	return workerArgs
+}
+
 type Qwen3TtsAdapter struct{ CommandBase }
 
 func NewQwen3TtsAdapter(cfg config.StorageConfig) *Qwen3TtsAdapter {
@@ -2359,30 +2571,232 @@ func (a *Qwen3TtsAdapter) Invoke(ctx context.Context, model models.ModelSpec, re
 		return models.InvokeResult{}, err
 	}
 	outPath := filepath.Join(audioDir, uuid.New().String()+".wav")
-	instruct := "A natural, clear voice with precise articulation and a relaxed pace."
-	if v, ok := req.Payload["instruct"].(string); ok && v != "" {
-		instruct = v
-	} else if v, ok := req.Payload["instructions"].(string); ok && v != "" {
-		instruct = v
-	}
-	workerArgs := map[string]any{
-		"text":        text,
-		"instruct":    instruct,
-		"language":    "Auto",
-		"max_tokens":  2048,
-		"temperature": 0.75,
-	}
-	for _, k := range []string{"language", "max_tokens", "temperature", "seed"} {
-		if v, ok := req.Payload[k]; ok && v != nil {
-			workerArgs[k] = v
-		}
-	}
+	workerArgs := buildQwen3TtsWorkerArgs(text, req.Payload)
 	if progress != nil {
 		ph := "synthesizing"
 		progress(nil, &ph)
 	}
 	inBytes, _ := json.Marshal(workerArgs)
 	if _, err := a.RunCommand(ctx, model, []string{pyExe, "-c", audioWorkerScript, "tts", model.ExpandedPath(), outPath}, inBytes, nil); err != nil {
+		_ = os.Remove(outPath)
+		return models.InvokeResult{}, err
+	}
+	wav, err := os.ReadFile(outPath)
+	if err != nil || len(wav) <= 44 || string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
+		_ = os.Remove(outPath)
+		return models.InvokeResult{}, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid WAV output at %s", model.ID, outPath)}
+	}
+	return models.InvokeResult{Data: map[string]any{"audio": wav, "media_type": "audio/wav", "path": outPath}}, nil
+}
+
+func parsePokkaStringOption(modelID, field string, raw any) (string, bool, error) {
+	if raw == nil {
+		return "", false, nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", false, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: pokka_tts %s must be a string", modelID, field)}
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false, nil
+	}
+	return s, true, nil
+}
+
+func validatePokkaBackend(modelID string, raw any) (string, error) {
+	s, ok := raw.(string)
+	if !ok {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid pokka_tts backend %v", modelID, raw)}
+	}
+	norm := strings.ToLower(strings.TrimSpace(s))
+	if !pokkaAllowedBackends[norm] {
+		return "", &models.AdapterOperationError{Msg: fmt.Sprintf("%s: unsupported pokka_tts backend %q", modelID, s)}
+	}
+	return norm, nil
+}
+
+func parsePokkaTemp(modelID string, raw any) (float64, error) {
+	var val float64
+	switch v := raw.(type) {
+	case float64:
+		val = v
+	case float32:
+		val = float64(v)
+	case int:
+		val = float64(v)
+	case int64:
+		val = float64(v)
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid pokka_tts temp %q", modelID, v)}
+		}
+		val = f
+	default:
+		return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid pokka_tts temp %v", modelID, raw)}
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val > 2.0 {
+		return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: pokka_tts temp %v must be between 0 and 2", modelID, val)}
+	}
+	return val, nil
+}
+
+func parsePokkaSeed(modelID string, raw any) (int64, error) {
+	var val int64
+	switch v := raw.(type) {
+	case int:
+		val = int64(v)
+	case int64:
+		val = v
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: pokka_tts seed out of range", modelID)}
+		}
+		val = int64(v)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 0 || v > float64(math.MaxInt64) {
+			return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid pokka_tts seed %v", modelID, raw)}
+		}
+		val = int64(v)
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid pokka_tts seed %q", modelID, v)}
+		}
+		val = n
+	default:
+		return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: invalid pokka_tts seed %v", modelID, raw)}
+	}
+	if val < 0 {
+		return 0, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: pokka_tts seed must be non-negative", modelID)}
+	}
+	return val, nil
+}
+
+func buildPokkaWorkerArgs(model models.ModelSpec, payload map[string]any) (map[string]any, error) {
+	text, _ := payload["text"].(string)
+	if text == "" {
+		text, _ = payload["input"].(string)
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, &models.AdapterOperationError{Msg: fmt.Sprintf("%s: speech text is required", model.ID)}
+	}
+
+	defaults := parameters.RequestDefaults(model.EngineConfig)
+
+	backend := "cpu"
+	for _, raw := range []any{model.EngineConfig["backend"], defaults["backend"], payload["backend"]} {
+		if raw == nil {
+			continue
+		}
+		b, err := validatePokkaBackend(model.ID, raw)
+		if err != nil {
+			return nil, err
+		}
+		backend = b
+	}
+
+	lang := "zh"
+	for _, src := range []map[string]any{defaults, payload} {
+		if v, ok, err := parsePokkaStringOption(model.ID, "language", src["language"]); err != nil {
+			return nil, err
+		} else if ok {
+			lang = v
+			continue
+		}
+		if v, ok, err := parsePokkaStringOption(model.ID, "lang", src["lang"]); err != nil {
+			return nil, err
+		} else if ok {
+			lang = v
+		}
+	}
+
+	voice := "zh"
+	for _, src := range []map[string]any{defaults, payload} {
+		if v, ok, err := parsePokkaStringOption(model.ID, "voice", src["voice"]); err != nil {
+			return nil, err
+		} else if ok {
+			voice = v
+		}
+	}
+
+	temp := 0.25
+	for _, src := range []map[string]any{defaults, payload} {
+		if raw := src["temp"]; raw != nil {
+			t, err := parsePokkaTemp(model.ID, raw)
+			if err != nil {
+				return nil, err
+			}
+			temp = t
+		}
+	}
+
+	workerArgs := map[string]any{
+		"text":    text,
+		"backend": backend,
+		"lang":    lang,
+		"voice":   voice,
+		"temp":    temp,
+	}
+
+	var seedVal *int64
+	for _, src := range []map[string]any{defaults, payload} {
+		if raw := src["seed"]; raw != nil {
+			s, err := parsePokkaSeed(model.ID, raw)
+			if err != nil {
+				return nil, err
+			}
+			seedVal = &s
+		}
+	}
+	if seedVal != nil {
+		workerArgs["seed"] = *seedVal
+	}
+	return workerArgs, nil
+}
+
+type PokkaTtsAdapter struct{ CommandBase }
+
+func NewPokkaTtsAdapter(cfg config.StorageConfig) *PokkaTtsAdapter {
+	return &PokkaTtsAdapter{CommandBase: NewCommandBase(cfg, "pokka_tts", models.ModalityTTS)}
+}
+
+func (a *PokkaTtsAdapter) pokkaProcessEnv() (map[string]string, error) {
+	env, err := a.externalTempEnv()
+	if err != nil {
+		return nil, err
+	}
+	env["PYTHONDONTWRITEBYTECODE"] = "1"
+	env["HF_HUB_OFFLINE"] = "1"
+	env["HF_HUB_DISABLE_XET"] = "1"
+	return env, nil
+}
+
+func (a *PokkaTtsAdapter) Invoke(ctx context.Context, model models.ModelSpec, req models.InvokeRequest, progress ProgressCallback) (models.InvokeResult, error) {
+	workerArgs, err := buildPokkaWorkerArgs(model, req.Payload)
+	if err != nil {
+		return models.InvokeResult{}, err
+	}
+	pyExe, err := externalPythonExe(model)
+	if err != nil {
+		return models.InvokeResult{}, err
+	}
+	audioDir, err := a.OutputDirectory("audio")
+	if err != nil {
+		return models.InvokeResult{}, err
+	}
+	procEnv, err := a.pokkaProcessEnv()
+	if err != nil {
+		return models.InvokeResult{}, err
+	}
+	outPath := filepath.Join(audioDir, uuid.New().String()+".wav")
+	if progress != nil {
+		ph := "synthesizing"
+		progress(nil, &ph)
+	}
+	inBytes, _ := json.Marshal(workerArgs)
+	if _, err := a.RunCommandWithEnv(ctx, model, []string{pyExe, "-c", pokkaWorkerScript, model.ExpandedPath(), outPath}, inBytes, procEnv, nil); err != nil {
 		_ = os.Remove(outPath)
 		return models.InvokeResult{}, err
 	}
@@ -2483,7 +2897,7 @@ func BuildMockRegistry(catalog *models.ModelCatalog) *Registry {
 		seen[m.Engine] = true
 		_ = reg.Register(NewMockAdapter(m.Engine))
 	}
-	for _, eng := range []string{"llama_cpp", "omlx", "splash", "strata", "h3metal", "comfyui", "h3capp", "faster_whisper", "qwen3_tts", "ocr", "ollama", "lmstudio"} {
+	for _, eng := range []string{"llama_cpp", "omlx", "splash", "strata", "h3metal", "comfyui", "h3capp", "faster_whisper", "qwen3_tts", "pokka_tts", "ocr", "ollama", "lmstudio"} {
 		if !seen[eng] {
 			_ = reg.Register(NewMockAdapter(eng))
 		}

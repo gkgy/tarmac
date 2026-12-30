@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build and verify the offline Apple Silicon Pure Go + Swift Tarmac v1.0.1 DMG.
+# Build and verify the offline Apple Silicon Pure Go + Swift Tarmac v1.0.2 DMG.
 set -eu
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUTPUT="${1:?Usage: scripts/build_dmg.sh <output-dir> [license-path]}"
 LICENSE_SRC="${2:-$REPO/LICENSE}"
-VERSION="1.0.1"
+VERSION="1.0.2"
 IMAGE="Tarmac-v${VERSION}-Installer.dmg"
 GO_BIN="${GO_BIN:-$(command -v go || echo "$HOME/.local/bin/go")}"
 
@@ -131,7 +131,7 @@ for tier in exclusive warm micro; do
     fi
 done
 
-# 4. Write sanitized Info.plist (CFBundleShortVersionString = 1.0.1, local.tarmac.launcher)
+# 4. Write sanitized Info.plist (CFBundleShortVersionString = 1.0.2, local.tarmac.launcher)
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

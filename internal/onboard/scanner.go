@@ -239,7 +239,9 @@ func Discover(sources []string, extraPaths []string, home string, volumes []stri
 			}
 		}
 		kind := detectModality(name, cfg)
-		if engine == "omlx" {
+		if engine == "pokka_tts" {
+			kind = "tts"
+		} else if engine == "omlx" {
 			if mapped, ok := map[string]string{"ocr": "ocr", "asr": "faster_whisper", "tts": "qwen3_tts"}[kind]; ok {
 				engine = mapped
 			}
@@ -539,10 +541,19 @@ func Discover(sources []string, extraPaths []string, home string, volumes []stri
 					var ec map[string]any
 					alloc := "on_demand"
 					if port, ok := remotePorts[remoteKey{source: "splash", name: alias}]; ok && port > 0 {
-						ec = map[string]any{"base_url": fmt.Sprintf("http://127.0.0.1:%d", port), "remote_model": alias}
+						ec = map[string]any{
+							"base_url":       fmt.Sprintf("http://127.0.0.1:%d", port),
+							"remote_model":   alias,
+							"max_cache_disk": "0",
+						}
 						alloc = "coop_active"
 					} else {
-						ec = map[string]any{"managed": true, "prepared_model_path": dir, "remote_model": alias}
+						ec = map[string]any{
+							"managed":             true,
+							"prepared_model_path": dir,
+							"remote_model":        alias,
+							"max_cache_disk":      "0",
+						}
 					}
 					add("splash", name, dir, sz, "splash", "splash", cfg, ec, "", alloc)
 				}
@@ -657,6 +668,45 @@ func Discover(sources []string, extraPaths []string, home string, volumes []stri
 				}
 			}
 			lowDir := strings.ToLower(filepath.ToSlash(dir))
+			if files["tokenizer-v5.json"] && sr.fixed != "splash" && !hasStrataFile {
+				voicesManifest := filepath.Join(dir, "voices", "voices.json")
+				if vInfo, vErr := os.Stat(voicesManifest); vErr == nil && vInfo.Mode().IsRegular() {
+					var wPaths []string
+					for fn := range files {
+						if strings.HasSuffix(fn, ".safetensors") {
+							wPaths = append(wPaths, filepath.Join(dir, fn))
+						}
+					}
+					if len(wPaths) == 0 {
+						wPaths = append(wPaths, filepath.Join(dir, "tokenizer-v5.json"), voicesManifest)
+					}
+					cfg := map[string]any{}
+					if files["config.json"] {
+						cfg = readJSONMap(filepath.Join(dir, "config.json"))
+					}
+					name := filepath.Base(dir)
+					if filepath.Base(filepath.Dir(dir)) == "snapshots" {
+						pp := filepath.Base(filepath.Dir(filepath.Dir(dir)))
+						if strings.HasPrefix(pp, "models--") {
+							name = strings.ReplaceAll(strings.TrimPrefix(pp, "models--"), "--", "/")
+						}
+					}
+					quant := ""
+					if qm, ok := cfg["quantization_mode"].(string); ok && qm != "" {
+						quant = strings.ToUpper(qm)
+					} else if qMap, ok := cfg["quantization"].(map[string]any); ok {
+						if bits, ok := qMap["bits"].(float64); ok && bits > 0 {
+							quant = fmt.Sprintf("%dbit", int(bits))
+						}
+					}
+					src := sr.fixed
+					if src == "" {
+						src = "huggingface"
+					}
+					add(src, name, dir, weightsSize(wPaths), "safetensors", "pokka_tts", cfg, nil, quant, "on_demand")
+					return filepath.SkipDir
+				}
+			}
 			if files["config.json"] && sr.fixed != "splash" && !hasStrataFile &&
 				!strings.Contains(lowDir, "speech_tokenizer") &&
 				!strings.Contains(lowDir, "dflash2") &&
@@ -774,8 +824,9 @@ func Discover(sources []string, extraPaths []string, home string, volumes []stri
 		sum := sha256.Sum256([]byte(rk.name))
 		p := filepath.Join(home, ".splash", fmt.Sprintf("port-%d", port), hex.EncodeToString(sum[:])[:12])
 		add("splash", rk.name, p, sz, "live", "splash", nil, map[string]any{
-			"remote_model": rk.name,
-			"base_url":     fmt.Sprintf("http://127.0.0.1:%d", port),
+			"remote_model":   rk.name,
+			"base_url":       fmt.Sprintf("http://127.0.0.1:%d", port),
+			"max_cache_disk": "0",
 		}, "", "coop_active")
 	}
 

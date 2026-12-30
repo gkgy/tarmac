@@ -20,6 +20,7 @@ import (
 	"github.com/gkgy/tarmac/internal/config"
 	"github.com/gkgy/tarmac/internal/memory"
 	"github.com/gkgy/tarmac/internal/models"
+	"github.com/gkgy/tarmac/internal/onboard"
 	"github.com/gkgy/tarmac/internal/scheduler"
 )
 
@@ -399,6 +400,90 @@ func TestOnboardApplyAutoCreatesTarmacYAML(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfgDir, "tarmac.yaml")); err != nil {
 		t.Fatalf("expected tarmac.yaml to be auto-created: %v", err)
+	}
+}
+
+func TestOnboardApplySplashDefaultsZeroWithoutOverwritingExisting(t *testing.T) {
+	reqSSD := false
+	existingSpec := models.ModelSpec{
+		ID:                 "existing-splash",
+		Name:               "Existing Splash",
+		Modality:           models.ModalityLLM,
+		Engine:             "splash",
+		Path:               "/tmp/existing-splash",
+		EstRamGB:           10,
+		Tier:               models.TierExclusive,
+		Policy:             "interactive",
+		Allocation:         "on_demand",
+		RequiresExternalSD: &reqSSD,
+		EngineConfig: map[string]any{
+			"managed":               true,
+			"max_cache_disk":        "16G",
+			"max_cache_disk_writes": "80G",
+		},
+	}
+	srv, cfgDir := newRound3Server(t, &models.ModelCatalog{Models: []models.ModelSpec{existingSpec}}, adapters.NewRegistry())
+
+	// Create a synthetic prepared Splash model inside srv.HomeDir.
+	spDir := filepath.Join(srv.HomeDir, ".splash", "models", "fresh-splash")
+	if err := os.MkdirAll(spDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spDir, "model.json"), []byte(`{"model_id":"demo/fresh-splash"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spDir, "weights.gguf"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scan using isolated volumes=empty, live=false to obtain exact candidate ID for fresh-splash.
+	disc, err := onboard.Discover([]string{"splash"}, nil, srv.HomeDir, []string{}, false, &srv.Config.Memory)
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	cands, _ := disc["candidates"].([]map[string]any)
+	if len(cands) != 1 {
+		t.Fatalf("expected 1 synthetic splash candidate, got %d", len(cands))
+	}
+	freshID := cands[0]["id"].(string)
+
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"sources": []string{"splash"},
+		"ids":     []string{freshID},
+		"mode":    "merge",
+		"dry_run": false,
+	})
+	req := httptest.NewRequest("POST", "http://127.0.0.1:19000/api/onboard/apply", bytes.NewReader(bodyBytes))
+	req.Host = "127.0.0.1:19000"
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Reload persisted models.yaml and verify both existing and new entries.
+	reloaded, err := config.LoadModelCatalog(filepath.Join(cfgDir, "models.yaml"))
+	if err != nil {
+		t.Fatalf("LoadModelCatalog failed: %v", err)
+	}
+	byID := map[string]models.ModelSpec{}
+	for _, m := range reloaded.Models {
+		byID[m.ID] = m
+	}
+	gotExisting, ok := byID["existing-splash"]
+	if !ok {
+		t.Fatalf("existing-splash missing after onboard merge")
+	}
+	if gotExisting.EngineConfig["max_cache_disk"] != "16G" || gotExisting.EngineConfig["max_cache_disk_writes"] != "80G" {
+		t.Fatalf("existing splash config was unexpectedly overwritten: %#v", gotExisting.EngineConfig)
+	}
+	gotFresh, ok := byID[freshID]
+	if !ok {
+		t.Fatalf("newly onboarded splash model %s missing", freshID)
+	}
+	if gotFresh.EngineConfig["max_cache_disk"] != "0" {
+		t.Fatalf("expected newly onboarded splash model to persist max_cache_disk=\"0\", got %#v", gotFresh.EngineConfig)
 	}
 }
 

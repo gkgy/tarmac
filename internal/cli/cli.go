@@ -943,6 +943,26 @@ func cmdDoctor(args []string, globalJSON bool) int {
 	}
 	_ = tw.Flush()
 	fmt.Printf("SSD: %s; caches_isolated=%v\n", rep.Volume.Message, rep.CachesIsolated)
+	if len(rep.SSDCacheChecks) > 0 {
+		warns := 0
+		for _, c := range rep.SSDCacheChecks {
+			if c.Status == "warn" {
+				warns++
+				label := c.Engine
+				if c.ModelID != "" {
+					label = fmt.Sprintf("%s (%s)", c.Engine, c.ModelID)
+				}
+				fmt.Printf("SSD cache [WARN] %s: %s", label, c.Message)
+				if c.Recommendation != "" {
+					fmt.Printf(" — %s", c.Recommendation)
+				}
+				fmt.Println()
+			}
+		}
+		if warns == 0 {
+			fmt.Printf("SSD cache wear guard: OK (%d checked)\n", len(rep.SSDCacheChecks))
+		}
+	}
 	for _, cs := range rep.ClientSync {
 		state := "not registered"
 		if cs.Registered {
